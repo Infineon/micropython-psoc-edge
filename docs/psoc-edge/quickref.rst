@@ -20,13 +20,18 @@ working with this port it may be useful to get an overview of the microcontrolle
 
    general.rst
    installation.rst
+   mpy-usage.rst
 
-.. note::
+General board control
+---------------------
 
-    You can follow the latest progress for this port in the `Infineon MicroPython
-    PSOC™ Edge fork <https://github.com/Infineon/micropython-psoc-edge>`_.
-    We are working to bring those features here. Meanwhile, you can try them early
-    by installing the fork version.
+See the :mod:`machine` module for more details.
+
+The :mod:`machine` module::
+
+    import machine
+
+    machine.freq()          # get the current frequency of the Core M33
 
 Pins and GPIO
 -------------
@@ -158,13 +163,17 @@ The following parameters have port-specific behavior:
 
         - ``trigger``: The ``Pin.IRQ_LOW_LEVEL`` and ``Pin.IRQ_HIGH_LEVEL`` triggers are not supported.
         - ``wake``: The wake parameter is currently not supported.
-        - ``hard``: This parameter is ignored. It can be passed but currently has no effect.
+
+.. note::
+
+    When using ``hard=True``, the callback runs directly in ISR context — keep it
+    short and allocation-free (no ``print``, no heap allocation).
 
 .. note::
 
     **None** of the non-core methods from the Pin API are currently implemented for this port.
 
-Signal
+Signal 
 ^^^^^^
 
 There's a higher-level abstraction :ref:`machine.Signal <machine.Signal>`
@@ -190,6 +199,69 @@ Use :func:`machine.bitstream` directly for timing-sensitive one-wire protocols::
     
     - Each timing value must be at least 300 ns; smaller values raise ``ValueError``.
     - If the runtime core clock is invalid (0 Hz), transmission raises ``ValueError``.
+
+Memory access
+-------------
+
+See :mod:`machine` (``mem8``, ``mem16``, ``mem32``) for the full API.
+
+These objects allow direct read/write access to memory-mapped addresses using
+subscript notation::
+
+    from machine import mem8, mem16, mem32
+
+    # Read ARM Cortex-M33 CPUID register (read-only, always safe)
+    cpuid = mem32[0xE000ED00]
+
+    # Read SysTick reload value to derive CPU clock
+    # reload = 200000 counts at 1 kHz tick -> 200 MHz
+    reload = mem32[0xE000E014]
+
+    # Toggle two GPIO pins atomically in a single write
+    GPIO_PRT10 = 0x42810500
+    OUT_SET    = GPIO_PRT10 + 0x08   # drive HIGH
+    OUT_CLR    = GPIO_PRT10 + 0x04   # drive LOW
+    mem32[OUT_SET] = (1 << 7) | (1 << 5)  # P10_7 and P10_5 simultaneously
+
+.. note::
+    ``mem32`` returns a signed integer. For values with bit 31 set, mask with
+    ``0xFFFFFFFF`` to get the unsigned representation::
+
+        value = mem32[addr] & 0xFFFFFFFF
+
+ADC (analog to digital conversion)
+----------------------------------
+
+See :ref:`machine.ADC <machine.ADC>` and :ref:`machine.ADCBlock <machine.ADCBlock>`.
+
+On the PSOC™ Edge, a single ADC block with id - ``0`` is available.
+
+Use :class:`ADC` to read analog values from an ADC-capable pin::
+
+    from machine import ADC
+
+    adc = ADC('P15_1')
+    print(adc.read_u16())  # raw analog value in the range 0..65535
+    print(adc.read_uv())   # analog value in microvolts
+    adc.deinit()
+
+This port also supports :class:`ADCBlock` to provide control over ADC configuration.
+
+``ADCBlock.connect()`` accepts a channel, a pin, or both when they resolve to the same ADC source.
+
+Use :class:`ADCBlock` to connect a channel to a pin::
+
+    from machine import ADCBlock
+
+    blk = ADCBlock(0, bits=12)
+    adc = blk.connect(1, 'P15_1')
+    print(adc.read_u16())
+    adc.deinit()
+
+.. note::
+
+    ``ADCBlock(0, bits=12)`` is supported on this port.
+    Other ``bits`` values are rejected.
 
 Real time clock (RTC)
 ---------------------
@@ -247,7 +319,21 @@ See :ref:`machine.RTC <machine.RTC>`: ::
     RTC alarm timing on this port has second-level resolution. Millisecond alarm values are accepted, but are rounded
     up to whole seconds internally.
 
-Hardware I2C bus
+Watch dog timer (WDT)
+---------------------
+
+See :ref:`machine.WDT <machine.WDT>`: ::
+
+    from machine import WDT
+
+    wdt = WDT(timeout=2000) # initialise wdt with id = 0 (default),
+                            # timeout in milliseconds
+    wdt.feed() # Feed the WDT. Do this periodically before the timeout.
+
+.. note::
+    The minimum timeout is 1 millisecond and the maximum timeout is 383999 milliseconds (~6.4 minutes).
+
+Hardware I2C bus 
 ----------------
 
 See :ref:`machine.I2C <machine.I2C>` and :ref:`machine.I2CTarget <machine.I2CTarget>` for the complete I2C API reference.
@@ -313,7 +399,7 @@ Constructor
 .. Note::
 
    These parameters are not implemented:
-   
+
    - ``txbuf``
    - ``invert`` 
 
@@ -324,3 +410,343 @@ Methods
 .. method:: UART.init(baudrate=9600, bits=8, parity=None, stop=1, *, ...)
 
     The same parameters as the constructor are supported, with the same limitations.
+
+
+PWM
+----
+
+Pulse Width Modulation (PWM) signal output on the PSOC™ Edge. See :ref:`machine.PWM <machine.PWM>` for the standard MicroPython PWM API.
+
+.. note::
+
+    On this port, PWM output is available exclusively on pins **P16_1** through **P16_7**. Each pin is backed by an independent TCPWM0 counter, 
+    so each instance can run at a different frequency simultaneously. A maximum of **7** PWM instances can be active at the same time.
+
+.. note::
+
+    The base clock driving all counters is **1 MHz** (derived from the 100 MHz PCLK via a shared 16-bit divider). 
+    This gives a frequency range of **1 Hz - 500 kHz** and a period resolution of 1 µs.
+
+A PWM object can be created and started using::
+
+    from machine import PWM
+
+    pwm = PWM("P16_1", freq=1000, duty_u16=32767)  # 1 kHz, 50 % duty cycle
+
+Constructor
+^^^^^^^^^^^^
+
+.. class:: PWM(pin, *, freq, duty_u16, duty_ns, invert=False)
+
+    Construct and immediately start a PWM signal on *pin*.
+
+      - ``pin`` — the output pin. Accepts a string label (``"P16_1"``), a ``Pin.cpu.<pin>`` object, or a ``Pin.board.<pin>`` object.
+        The pin must be one of the PWM-capable pins P16_1 - P16_7.
+      - ``freq`` — output frequency in Hz (**required**). Must be in the range 1 - 500 000.
+      - ``duty_u16`` — duty cycle as a 16-bit unsigned integer 0-65535 (0 % - ~100 %).
+      - ``duty_ns`` — duty cycle (high pulse width) in nanoseconds. Must not exceed the period (``1 000 000 000 / freq`` ns).
+      - ``invert`` — if ``True``, inverts the output polarity. Default is ``False``.
+
+    Raises ``ValueError`` if the pin does not support PWM, if a PWM instance for that pin already exists without calling ``deinit()`` 
+    first, or if the frequency or duty arguments are out of range.
+
+Complete example
+^^^^^^^^^^^^^^^^
+
+::
+
+    from machine import PWM
+
+    # Start a 1 kHz signal at 50 % duty cycle on P16_1
+    pwm = PWM("P16_1", freq=1000, duty_u16=32767)
+    print(pwm)                     # PWM(Pin.cpu.P16_1, freq=1000, duty=50.00%)
+
+    # Read back the current settings
+    print(pwm.freq())              # 1000
+    print(pwm.duty_u16())          # 32767
+    print(pwm.duty_ns())           # 500000  (0.5 ms duty cycle at 1 kHz)
+
+    # Update frequency only — duty ratio preserved
+    pwm.freq(2000)
+    print(pwm.freq())              # 2000
+
+    # Switch to nanosecond duty control: 250 µs duty cycle at 2 kHz = 50 %
+    pwm.duty_ns(250000)
+    print(pwm.duty_ns())           # 250000
+
+    # Reconfigure completely
+    pwm.init(freq=500, duty_u16=16383)   # 500 Hz, 25 %
+
+    # Stop and release the pin
+    pwm.deinit()
+
+
+Timer
+-----
+
+Hardware timer using the TCPWM0 peripheral on the PSOC™ Edge. See :ref:`machine.Timer <machine.Timer>` for the standard MicroPython Timer API.
+
+.. note::
+
+    This port provides **32** independent hardware timer instances (IDs ``0`` to ``31``).
+
+    - **32-bit timers**: IDs ``0`` through ``7`` (TCPWM0 counters ``0`` through ``7``).
+    - **16-bit timers**: IDs ``8`` through ``31`` (TCPWM0 counters ``256`` through ``279``).
+
+    Only one instance per ID can exist at a time; constructing a second ``Timer(id)`` without calling ``deinit()`` first raises a ``ValueError``.
+
+.. note::
+
+    The timer clock is **1 MHz** (shared with the system tick). This means:
+
+    - The minimum resolvable period is **1 µs**.
+    - With ``period``, the minimum value is **1 ms**.
+    - For **32-bit timers** (IDs ``0`` to ``7``), the maximum period is **4 294 967 ms** (~49.7 days).
+    - For **16-bit timers** (IDs ``8`` to ``31``), the maximum period is **65 ms**.
+    - With ``freq``, the minimum frequency is **1 Hz** and the maximum is **1 000 000 Hz** (1 MHz).
+    - Computed period ticks must fit the selected counter width: **1-4 294 967 295** for 32-bit timers, **1-65 535** for 16-bit timers.
+    - The ``hard`` parameter is supported. When ``True``, the callback executes in ISR context
+      — keep it short and allocation-free (no ``print``, no heap allocation).
+
+Complete example
+^^^^^^^^^^^^^^^^
+
+::
+
+    from machine import Timer
+    import time
+
+    # --- Periodic soft timer (default) ---
+    count = 0
+
+    def on_tick(timer):
+        global count
+        count += 1
+        print("tick", count)
+
+    tim = Timer(0, mode=Timer.PERIODIC, period=500, callback=on_tick)
+    time.sleep(3)          # let it fire ~6 times
+    tim.deinit()
+
+    # --- One-shot timer ---
+    def on_done(timer):
+        print("one-shot fired")
+
+    tim = Timer(1, mode=Timer.ONE_SHOT, period=1000, callback=on_done)
+    time.sleep(2)
+    tim.deinit()
+
+    # --- Frequency-based timer ---
+    def on_freq(timer):
+        print("2 Hz tick")
+
+    tim = Timer(2, mode=Timer.PERIODIC, freq=2, callback=on_freq)
+    time.sleep(3)
+    tim.deinit()
+
+    # --- Hard IRQ timer (callback runs in ISR — must be allocation-free) ---
+    fired = [False]
+
+    def on_hard(timer):
+        fired[0] = True     # list index write is allocation-free
+
+    tim = Timer(0, mode=Timer.ONE_SHOT, period=100, callback=on_hard, hard=True)
+    time.sleep_ms(200)
+    tim.deinit()
+    print("hard fired:", fired[0])
+
+Counter
+-------
+
+Hardware edge counter using TCPWM0 on PSOC-Edge. See :ref:`machine.Counter <machine.Counter>` for the common API.
+
+This section lists only PSOC-Edge specifics and deviations.
+
+.. note::
+
+    - IDs ``0`` to ``31`` are available (same TCPWM mapping as ``Timer``: 32-bit IDs ``0-7``, 16-bit IDs ``8-31``).
+    - ``src`` must be a pin with ``PERI_TR_IO_INPUT`` routing. This is a mandatory parameter for the constructor.
+    - Constructing ``Counter(id, src)`` again while that instance is active raises ValueError instead of returning/reinitialising the existing instance. Call ``deinit()`` first.
+    - ``min`` must be ``< max``. Both can be negative (e.g., ``min=-100, max=100``).
+    - ``match`` is an init-only parameter. It cannot be changed at runtime.
+    - ``filter_ns`` is currently not supported.
+    - ``match_pin`` is currently not supported.
+
+Complete example
+^^^^^^^^^^^^^^^^
+
+::
+
+    # Setup on KIT_PSE84_AI:
+    #   P16_7 -> P11_1  (pulse source -> counter src)
+    # Optional for index/reset demo:
+    #   P16_6 -> P11_3
+
+    from machine import Counter, Pin
+    import time
+
+    src = Pin("P11_1")
+    pulse_out = Pin("P16_7", Pin.OUT, value=0)
+
+    # Uses edge/direction/max/min/index/reset/match in one init.
+    c = Counter(
+        0,
+        src=src,
+        edge=Counter.RISING,
+        direction=Counter.UP,
+        max=100,
+        min=-50,
+        index=Pin("P11_3"),
+        reset=Pin("P11_3"),
+        match=-25,
+    )
+
+    # value()/cycles() read-write API.
+    print("value:", c.value())
+    print("cycles:", c.cycles())
+    c.cycles(2)
+
+    irq_events = 0
+
+    def on_counter_irq(_counter):
+        global irq_events
+        irq_events += 1
+
+    # Subscribe to multiple trigger sources (bitmask).
+    irq = c.irq(handler=on_counter_irq,
+                trigger=Counter.IRQ_ROLL_OVER | Counter.IRQ_MATCH | Counter.IRQ_INDEX | Counter.IRQ_RESET)
+
+    # Generate a few pulses on src.
+    for _ in range(30):
+        pulse_out(1)
+        time.sleep_us(100)
+        pulse_out(0)
+        time.sleep_us(100)
+
+    print("value after pulses:", c.value())
+    print("cycles after pulses:", c.cycles())
+    print("irq flags:", irq.flags())
+    print("irq calls:", irq_events)
+
+    c.deinit()
+
+Network Module
+--------------
+
+The :mod:`network` module.
+
+See :ref:`network.WLAN <network.WLAN>`:
+
+This section documents only the PSOC™ Edge-specific WLAN behaviour.
+
+.. method:: WLAN.active([is_active])
+
+    Interface activation differs by interface type:
+
+    * STA: ``WLAN.active()`` returns the current connection state. Setting the STA active state is not supported.
+    * AP: ``WLAN.active()`` returns whether the access point is running, and ``WLAN.active(True/False)`` starts or stops it.
+
+.. method:: WLAN.scan(ssid=None, bssid=None)
+
+    STA only. Accepts one optional filter per call:
+
+    * ``ssid`` — return only networks matching this SSID.
+    * ``bssid`` — return only networks matching this BSSID (bytes of length 6).
+
+    Passing both filters together is not supported.
+
+.. method:: WLAN.connect(ssid, key=None, *, bssid=None)
+
+    Connect the STA interface to an access point.
+
+    * ``ssid`` is required.
+    * ``key`` is optional and may be omitted for open networks.
+    * ``bssid`` is optional and, if provided, must be 6 bytes.
+
+.. method:: WLAN.isconnected()
+
+    Return the interface connection state:
+
+    * STA: ``True`` when connected to an access point.
+    * AP: ``True`` when the access point is running and at least one station is associated.
+
+.. method:: WLAN.status('param')
+
+    .. warning::
+        This function does not provide link-up/down connection state. Use
+        ``isconnected()`` to check connection status.
+
+    The following query parameters are allowed:
+
+        * ``rssi`` — received signal strength in dBm (STA only).
+        * ``stations`` — list of connected station MAC addresses as bytes (AP only).
+
+.. method:: WLAN.config('param')
+            WLAN.config(param=value, ...)
+
+    Supported configuration parameters are:
+
+    * AP query parameters:
+
+        - ``channel``
+        - ``ssid``
+        - ``security``
+        - ``key`` / ``password`` — only queryable when the default AP password is set.
+        - ``mac``
+
+    * AP set parameters:
+
+        - ``channel``
+        - ``ssid``
+        - ``security``
+        - ``key`` / ``password``
+
+    * STA query parameters:
+
+        - ``channel``
+        - ``ssid``
+        - ``security``
+        - ``mac``
+
+    .. note::
+        STA has no settable config parameters. Use ``WLAN.connect(ssid, key)`` to associate to a network.
+
+Constants
+^^^^^^^^^
+
+Security mode constants:
+
+.. data:: WLAN.OPEN
+        WLAN.WEP
+        WLAN.WPA
+        WLAN.WPA2
+        WLAN.WPA3
+        WLAN.WPA2_WPA_PSK
+        WLAN.SEC_UNKNOWN
+
+The following helper can be run manually (or placed in ``boot.py``) to connect
+to a Wi-Fi network:
+
+::
+
+    def network_connect(ssid, key, timeout_s=30):
+        import network
+        import time
+
+        wlan = network.WLAN(network.STA_IF)
+
+        if wlan.isconnected():
+            print("[Network] Already connected")
+            print(wlan.ifconfig())
+            return
+
+        wlan.connect(ssid, key)
+
+        for _ in range(timeout_s):
+            if wlan.isconnected():
+                print("[Network] Connected")
+                print(wlan.ifconfig())
+                return
+            time.sleep(1)
+
+        print("[Network] Connection failed")
