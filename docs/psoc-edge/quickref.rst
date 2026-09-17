@@ -380,6 +380,483 @@ The I2CTarget implementation on PSOC™ Edge has the following port-specific det
     - EEPROM-like internal address phases wider than 8 bits (16/24/32-bit ``mem_addrsize``) are not implemented.
 
 
+Hardware SPI bus
+----------------
+
+See :ref:`machine.SPI <machine.SPI>` for the complete SPI master API reference.
+``SPITarget`` is a PSOC™ Edge-specific class and has no separate library page.
+
+Hardware SPI on PSOC™ Edge uses the SCB peripheral and supports both controller
+(master) and target (slave) modes.
+
+Controller mode (Master)
+^^^^^^^^^^^^^^^^^^^^^^^^
+
+Use the ``SPI`` class for controller-mode transfers::
+
+    from machine import SPI, Pin
+
+    spi = SPI(
+        baudrate=1_000_000,
+        polarity=0,
+        phase=0,
+        bits=8,
+        firstbit=SPI.MSB,
+        sck='P16_0',
+        mosi='P16_1',
+        miso='P16_2',
+    )
+
+    cs = Pin('P16_3', Pin.OUT, value=1)
+    tx = b'\x9f\x00\x00\x00'
+    rx = bytearray(4)
+
+    cs(0)
+    spi.write_readinto(tx, rx)
+    cs(1)
+    print(rx)
+
+Constructor arguments:
+
+    - ``id``: accepted for API compatibility, currently ignored.
+    - ``baudrate``: SPI clock in Hz. Default is ``1_000_000``.
+    - ``polarity`` / ``phase``: must be ``0`` or ``1``.
+    - ``bits``: only ``8`` is supported.
+    - ``firstbit``: ``SPI.MSB`` or ``SPI.LSB``.
+    - ``sck``, ``mosi``, ``miso``: required SPI signal pins.
+
+.. note::
+
+    Chip select (CS/SS) is controlled by user code with ``machine.Pin``.
+    It is not driven automatically by ``machine.SPI``.
+
+
+Target mode (Slave)
+^^^^^^^^^^^^^^^^^^^
+
+Use the ``SPITarget`` class for target-mode communication::
+
+    from machine import SPITarget
+
+    spi_t = SPITarget(
+        sck='P16_0',
+        mosi='P16_1',
+        miso='P16_2',
+        ssel='P16_3',
+        polarity=0,
+        phase=0,
+        bits=8,
+        firstbit=SPITarget.MSB,
+    )
+
+    tx = b'\x11\x22\x33\x44'
+    rx = bytearray(4)
+    spi_t.write_readinto(tx, rx)
+
+    spi_t.deinit()
+
+Constructor arguments:
+
+    - ``sck``: SPI clock pin.
+    - ``mosi``: target TX pin.
+    - ``miso``: target RX pin.
+    - ``ssel``: chip-select input pin.
+    - ``polarity`` / ``phase``: must be ``0`` or ``1``.
+    - ``bits``: only ``8`` is supported.
+    - ``firstbit``: ``SPITarget.MSB`` or ``SPITarget.LSB``.
+
+Constants:
+
+    - ``SPITarget.MSB``: most-significant-bit first.
+    - ``SPITarget.LSB``: least-significant-bit first.
+
+Methods:
+
+.. method:: SPITarget.readinto(buf)
+
+    Read bytes from the SPI target RX FIFO into writable buffer ``buf``.
+    Returns the number of bytes read.
+
+    Raises ``OSError`` on timeout.
+
+.. method:: SPITarget.write(buf)
+
+    Write bytes from buffer ``buf`` to the SPI target TX FIFO.
+    Returns the number of bytes written.
+
+    Raises ``OSError`` on timeout.
+
+.. method:: SPITarget.write_readinto(tx_buf, rx_buf)
+
+    Full-duplex transfer in target mode. Writes bytes from ``tx_buf`` and
+    reads bytes into ``rx_buf``.
+
+    ``tx_buf`` and ``rx_buf`` must have the same length.
+    Returns the number of bytes transferred.
+
+    Raises ``ValueError`` if buffer lengths differ.
+    Raises ``OSError`` on timeout.
+
+.. method:: SPITarget.deinit()
+
+    Deinitialise the SPITarget instance and release its underlying SCB resource.
+
+The SPITarget implementation on PSoC Edge has the following port-specific details:
+
+- ``sck``, ``mosi``, ``miso``, and ``ssel`` are all required.
+- ``bits`` is fixed to 8.
+- ``readinto()``, ``write()``, and ``write_readinto()`` are blocking and use an
+    internal timeout.
+- A single ``SPITarget`` instance is supported in this port configuration.
+
+
+Inter-Processor Communication (IPC)
+-------------------------------------
+
+The ``IPC`` class provides message-passing between the two cores using the
+hardware IPC pipe peripheral. This is a PSOC™ Edge-specific module — it is not part of
+the standard MicroPython ``machine`` API. Currently, for this port, IPC is supported to enable communication from the CM33 core to the CM55 core.
+.. note::
+
+    IPC is only available on builds compiled with the ``MULTI_CORE`` flag. The module is
+    not present on single-core firmware images. By default it is enabled for this port.
+
+.. note::
+
+    Only CM33 → CM55 communication is currently supported. The CM33 core always acts as
+    the initiating side; the CM55 firmware must be built and deployed separately.
+
+The constructor
+^^^^^^^^^^^^^^^
+
+::
+
+    from machine import IPC
+
+    ipc = IPC(src_core=IPC.CM33, target_core=IPC.CM55)
+
+Constructor arguments:
+
+    - ``src_core``: Source core ID. Currently only ``IPC.CM33`` (``0``) is supported.
+      Default is ``IPC.CM33``.
+    - ``target_core``: Destination core ID. Currently only ``IPC.CM55`` (``1``) is supported.
+      Default is ``IPC.CM55``.
+
+Up to 5 IPC object instances can be created and this is enforced by the constructor. Each instance can be configured with different source and target cores, but currently only CM33 → CM55 communication is supported regardless of the constructor arguments.
+
+Core ID and command constants
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+The following class-level constants are available on every ``IPC`` object:
+
+    - ``IPC.CM33``: Core ID for the CM33 core (``0``).
+    - ``IPC.CM55``: Core ID for the CM55 core (``1``).
+    - ``IPC.CMD_START``: Pre-defined start command (``0x82``).
+    - ``IPC.CMD_STOP``: Pre-defined stop command (``0x83``).
+
+Methods
+^^^^^^^
+
+.. method:: IPC.init()
+
+    Initialise the IPC pipe hardware. Must be called once after construction and before
+    any other IPC operation::
+
+        ipc.init()
+
+.. method:: IPC.register_client(client_id, callback, endpoint_id, endpoint_addr)
+
+    Register a client on the source endpoint so that incoming messages addressed
+    to ``client_id`` invoke ``callback``.
+
+        - ``client_id``: Unique client identifier (``0``–``7``). Each registered client
+          must have a unique ID.
+        - ``callback``: A callable invoked as ``callback(client)`` when a message arrives
+          for this client. The callback receives a single ``IPCClient`` object with the
+          following read-only attributes:
+
+          - ``client.cmd``: Command byte received from the target core.
+          - ``client.value``: 32-bit value received from the target core.
+          - ``client.id``: The client ID this message was addressed to.
+
+          The callback is deferred and runs in the MicroPython scheduler context (not in
+          the ISR), so it is safe to allocate memory and call any MicroPython function.
+
+        - ``endpoint_id``: Endpoint index for source core.
+        - ``endpoint_addr``: Endpoint address for the source core.
+
+    Returns ``True`` on success, ``False`` otherwise.
+
+    Maximum of 8 clients can be registered per endpoint. This is a PSOC™ Edge-specific limit.
+
+    Example — registering two independent services::
+
+        def svc1_cb(client):
+            print("Service1 received cmd=0x{:02X}".format(client.cmd))
+
+        def svc2_cb(client):
+            print("Service2 received cmd=0x{:02X}".format(client.cmd))
+
+        ipc.register_client(3, svc1_cb, 1, 1)   # Service 1
+        ipc.register_client(4, svc2_cb, 1, 1)   # Service 2
+
+.. method:: IPC.enable_core(core_id=IPC.CM55)
+
+    Boot the target core and wait for it to start. Currently only ``IPC.CM55`` is
+    supported.
+
+        - ``core_id``: The core to enable. Default is ``IPC.CM55``.
+
+    Calling this when the CM55 is already running prints a notice and returns immediately.
+    Allow a short delay after this call for CM55 initialisation
+    to complete before sending messages::
+
+        ipc.enable_core(IPC.CM55)
+        time.sleep(1)   # Wait for CM55 firmware to initialise
+
+.. method:: IPC.send(cmd, value=0, client_id)
+
+    Send a message to a client on the target core.
+
+        - ``cmd``: Command byte. Use ``IPC.CMD_START``, ``IPC.CMD_STOP``, or any
+          application-defined value.
+        - ``value``: Either a 32-bit integer payload (default ``0``) for a control
+          message, or a buffer (``bytes``, ``bytearray`` or ``memoryview``) to stream a
+          bulk payload. When a buffer is given the call takes the bulk data path
+          described in `Bulk data transfer`_ below, and the ``cmd`` argument is ignored
+          (the wire command is always ``IPC.CMD_DATA_AVAIL``).
+        - ``client_id``: Client ID on the target core.
+
+    Raises ``OSError`` if the send fails after the maximum number of retries, or if the
+    bulk ring stalls while streaming a payload::
+
+        ipc.send(IPC.CMD_START, 0, 5)   # Send CMD_START to CM55 client 5
+        ipc.send(IPC.CMD_STOP,  0, 6)   # Send CMD_STOP  to CM55 client 6
+
+.. method:: IPC.is_busy([core_id])
+
+    Check whether the IPC channel for the given core is currently locked.
+
+        - ``core_id``: ``IPC.CM33`` or ``IPC.CM55``
+
+    Returns ``True`` if the channel is busy, ``False`` otherwise::
+
+        if not ipc.is_busy():
+            ipc.send(IPC.CMD_START, 0, 5)
+
+        # Check a specific core explicitly
+        if ipc.is_busy(IPC.CM55):
+            print("CM33 channel is locked")
+
+Complete example
+^^^^^^^^^^^^^^^^
+
+The following example demonstrates two independent services sharing a single IPC endpoint,
+with each service using its own client IDs on both the CM33 and CM55 sides::
+
+    import time
+    from machine import IPC
+
+    ipc = IPC(src_core=IPC.CM33, target_core=IPC.CM55)
+    ipc.init()
+
+    # Per-service receive state
+    svc1 = {"received": False, "cmd": None}
+    svc2 = {"received": False, "cmd": None}
+
+    def svc1_cb(client):
+        svc1["received"] = True
+        svc1["cmd"] = client.cmd
+
+    def svc2_cb(client):
+        svc2["received"] = True
+        svc2["cmd"] = client.cmd
+
+    # Register both services on the CM33 endpoint (endpoint_id=1, endpoint_addr=1)
+    ipc.register_client(3, svc1_cb, 1, 1)   # Service 1 -- CM33 client_id=3
+    ipc.register_client(4, svc2_cb, 1, 1)   # Service 2 -- CM33 client_id=4
+
+    # Boot CM55 and wait for it to initialise
+    ipc.enable_core(IPC.CM55)
+    time.sleep(1)
+
+    # Send CMD_START to CM55 Service 1 (client_id=5); echo comes back to CM33 client_id=3
+    ipc.send(IPC.CMD_START, 0, 5)
+
+    # Send CMD_STOP to CM55 Service 2 (client_id=6); echo comes back to CM33 client_id=4
+    ipc.send(IPC.CMD_STOP, 0, 6)
+
+Bulk data transfer
+^^^^^^^^^^^^^^^^^^
+
+In addition to fixed ``cmd`` + 32-bit ``value`` control messages, the IPC channel can
+stream arbitrary byte buffers between the cores using a pair of lock-free ring buffers
+located in the shared ``m33_m55_shared`` memory region. This is useful for passing audio
+frames, tensors or any block of data that does not fit in a single control message.
+
+**Sending (CM33 → CM55)**
+
+Pass a buffer (``bytes``, ``bytearray`` or ``memoryview``) as the ``value`` argument of
+``IPC.send()``. The data is written to the host→target ring and the total length is
+announced to the target ``client_id`` with the ``IPC.CMD_DATA_AVAIL`` doorbell. Payloads
+larger than the 64 KB ring are supported: ``IPC.send()`` blocks (with a bounded back-off)
+and keeps streaming the remainder as the CM55 drains the ring. The ``cmd`` argument is
+ignored on this path (``IPC.CMD_DATA_AVAIL`` is always the wire command)::
+
+    # Bulk transfer: pass a buffer as ``value`` to stream it to CM55 client 5.
+    payload = bytes(range(256)) * 40         # 10240 bytes
+    ipc.send(IPC.CMD_DATA_AVAIL, payload, 5) # cmd ignored; DATA_AVAIL announces the length
+
+**Receiving (CM55 → CM33)**
+
+When the CM55 firmware sends data back it announces it with ``IPC.CMD_DATA_AVAIL`` to a
+CM33 client. Inside that client's callback, branch on the command and drain the
+target→host ring with ``client.read()``:
+
+    - ``client.value`` holds the total number of bytes being sent.
+    - ``client.read()`` returns up to one ring chunk as a ``memoryview``, or an empty
+      ``bytes`` object when no data is available yet. The underlying buffer is reused on
+      every call, so copy the bytes out (for example with ``bytearray.extend``) if you
+      need to retain them.
+    - Loop until ``client.value`` bytes have been read.
+
+Example — send a payload and verify the CM55 echo is received intact (assumes the shipped
+CM55 echo firmware, which returns whatever it receives)::
+
+    import time
+    from machine import IPC
+
+    ipc = IPC(src_core=IPC.CM33, target_core=IPC.CM55)
+    ipc.init()
+
+    rx = {"data": b"", "done": False}
+
+    def svc1_cb(client, state=rx):
+        # CM33 client 3 receives both command echoes and the bulk doorbell.
+        if client.cmd == IPC.CMD_DATA_AVAIL:
+            total = client.value          # bytes CM55 is sending back
+            buf = bytearray()
+            while len(buf) < total:
+                mv = client.read()        # <= one ring chunk
+                if len(mv) == 0:          # producer still streaming; wait briefly
+                    time.sleep_ms(1)
+                    continue
+                buf.extend(mv)            # copy out -- the memoryview is reused
+            state["data"] = bytes(buf)
+            state["done"] = True
+
+    ipc.register_client(3, svc1_cb, 1, 1)    # CM33 client_id=3
+    ipc.enable_core(IPC.CM55)
+    time.sleep(1)                            # wait for CM55 to initialise
+
+    payload = bytes(range(256)) * 40         # 10240 bytes, larger than one message
+    rx["done"] = False
+    ipc.send(IPC.CMD_DATA_AVAIL, payload, 5) # buffer -> bulk path, echoed to client 3
+
+    while not rx["done"]:                     # wait for the full echo
+        time.sleep_ms(10)
+
+    print("echoed", len(rx["data"]), "bytes, match:", rx["data"] == payload)
+
+.. note::
+
+    Each direction has its own 64 KB ring in the ``m33_m55_shared`` SOCMEM region, shared
+    coherently between the two cores, so sending and receiving can proceed concurrently
+    (full duplex).
+
+PDM - PCM bus
+--------------
+
+PDM/PCM is a asynchronous operation used to connect digital audio devices.
+At the physical level, a bus consists of 2 lines: CLK, DATA.
+
+.. warning:: 
+    This is not part of the core MicroPython libraries. Therefore, not mapping any existing machine class API and neither supported by other ports.
+
+PDM-PCM objects can be created and initialized using::
+
+    from machine import PDM_PCM
+
+    clk_pin = "P8_5"
+    data_pin = "P8_6"
+
+    pdm_pcm = PDM_PCM(
+    sck=clk_pin,
+    data=data_pin,
+    sample_rate=16000,
+    bits=PDM_PCM.BITS_16,
+    format=PDM_PCM.MONO,
+    gain=0,
+    )
+
+2 modes of operation are supported:
+ - blocking
+ - non-blocking
+
+
+Constructor
+^^^^^^^^^^^^
+
+.. class:: PDM_PCM(clk, data, sample_rate, bits, format, gain, ibuf)
+
+   Keyword-only parameters that are supported on this port:
+
+     - ``clk`` is a pin object for the clock line
+     - ``data`` is a pin object for the data line
+     - ``sample_rate`` specifies audio sampling rate. **Currently only 16 KHz sample rate is supported**.
+     - ``bits`` specifies word length - 16 and 32 being accepted values.
+     - ``format`` specifies channel format - STEREO or MONO.
+     - ``gain`` is the gain in dB. In case of STEREO format is applies to both channels. The range goes from -103 to +83 dB with 6 dB step. Values will be rounded to the closest step.
+     - ``ibuf`` is the size of the internal ring buffer (in bytes) storing the incoming audio data stream. Default is 20000.
+
+Methods
+^^^^^^^^
+
+.. method:: PDM_PCM.init(clk, data, sample_rate, bits, format, gain, ibuf)
+    
+    Initializes the PDM_PCM hardware as per the specified parameters. See the constructor for details on the supported parameters.
+
+.. method:: PDM_PCM.deinit()
+
+    Deinitializes the PDM_PCM object.
+
+.. method::  PDM_PCM.readinto(buf)
+
+    Read audio samples into the buffer specified by ``buf``. ``buf`` must support the buffer protocol, such as bytearray or array.
+    Sample size can be calculated as (PCM_bits/8) * (format_size); where format_size is 2(stereo mode) and 1(mono mode).
+    Returns number of bytes read.
+
+.. method::  PDM_PCM.irq(handler)
+
+    Set the callback.``handler`` is called when ``buf`` becomes full (``readinto`` method).
+    Setting a callback changes the ``readinto`` method to non-blocking operation.
+    ``handler`` is called in the context of the MicroPython scheduler.
+
+.. method::  PDM_PCM.gain([gain])
+    
+    Set/get the gain for of all the channels. The gain is specified in dB. The range goes from -103 to +83 dB with 6 dB step. Values will be rounded to the closest step.
+    Default is 0 dB.
+
+Constants
+^^^^^^^^^^
+
+.. data:: PDM_PCM.STEREO
+
+   for initialising the PDM_PCM ``format`` to stereo
+
+.. data:: PDM_PCM.MONO
+
+   for initialising the PDM_PCM ``format`` to mono
+
+.. data:: PDM_PCM.BITS_16
+
+   for initialising the PDM_PCM ``bits`` to 16
+
+.. data:: PDM_PCM.BITS_32
+
+   for initialising the PDM_PCM ``bits`` to 32
+
+
 UART
 ----
 
