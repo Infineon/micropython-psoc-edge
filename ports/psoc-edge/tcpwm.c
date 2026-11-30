@@ -46,18 +46,148 @@
  * for more information.
  */
 
-static mp_obj_t machine_tcpwm0_counter[MICROPY_PY_MACHINE_TCPWM0_NUM_COUNTERS] = { MP_OBJ_NULL };
+static void tcpwm_irq_handler(uint8_t id);
+
+#define DEFINE_TCPWM_IRQ_HANDLER(_idx, _grp, _cnt) \
+    static void tcpwm_irq_handler_##_idx(void) { \
+        tcpwm_irq_handler(_idx); \
+    }
+MICROPY_PY_MACHINE_TCPWM0_FOR_ALL_COUNTERS(DEFINE_TCPWM_IRQ_HANDLER)
+#undef DEFINE_TCPWM_IRQ_HANDLER
+
+// The maximum period of a counter is given by the counter width of its group.
+#define TCPWM_GRP_PERIOD_MAX(_grp) ((uint32_t)((1ULL << TCPWM_GRP_NR##_grp##_CNT_GRP_CNT_WIDTH) - 1ULL))
+
+#define MAP_TCPWM_CONFIG(_idx, _grp, _cnt) \
+    [_idx] = { \
+        .id = _idx, \
+        .cnt = _cnt, \
+        .tcpwm = TCPWM0, \
+        .clk = PCLK_TCPWM0_CLOCK_COUNTER_EN##_cnt, \
+        .period_max = TCPWM_GRP_PERIOD_MAX(_grp), \
+        .pclk_div = NULL, \
+        .irq = { \
+            .irq_num = tcpwm_0_interrupts_##_cnt##_IRQn, \
+            .priority = SYS_INT_IRQ_LOWEST_PRIORITY, \
+            .handler = tcpwm_irq_handler_##_idx, \
+        }, \
+        .owner = MP_OBJ_NULL, \
+        .owner_handler = NULL, \
+    },
+
+static tcpwm_obj_t tcpwm_obj[TCPWM_NUM_ENTRIES] = {
+    MICROPY_PY_MACHINE_TCPWM0_FOR_ALL_COUNTERS(MAP_TCPWM_CONFIG)
+};
+#undef MAP_TCPWM_CONFIG
+#undef TCPWM_GRP_PERIOD_MAX
 
 // Shared reference count for the TCPWM0 slave TCPWM_0_SLAVE_NR.
-static uint32_t machine_tcpwm0_slave_ref_count = 0;
+static uint32_t tcpwm_slave_ref_count = 0;
 
-// Map a TCPWM0 counter number to its index in the counter ownership array.
-// Returns -1 if the counter is not available in the device.
-#define TCPWM_COUNTER_INDEX_CASE(idx, grp, cnt) case cnt: \
-        return idx;
-static int machine_tcpwm_counter_to_index(uint32_t counter_num) {
+static void tcpwm_slave_init(en_clk_dst_t clk) {
+    pclk_div_slave_init(clk, CY_MMIO_TCPWM0_PERI_NR, CY_MMIO_TCPWM0_GROUP_NR, CY_MMIO_TCPWM0_SLAVE_NR);
+    tcpwm_slave_ref_count++;
+}
+
+static void tcpwm_slave_deinit(void) {
+    if (tcpwm_slave_ref_count == 0) {
+        return;
+    }
+    // Only tear the shared slave down once the last counter in use is released.
+    if (--tcpwm_slave_ref_count == 0) {
+        pclk_div_slave_deinit(CY_MMIO_TCPWM0_PERI_NR, CY_MMIO_TCPWM0_GROUP_NR, CY_MMIO_TCPWM0_SLAVE_NR);
+    }
+}
+
+static void tcpwm_irq_handler(uint8_t id) {
+    tcpwm_obj_t *obj = &tcpwm_obj[id];
+    if (obj->owner != MP_OBJ_NULL && obj->owner_handler != NULL) {
+        obj->owner_handler(obj->owner);
+    }
+}
+
+static MP_NORETURN void tcpwm_raise_in_use(uint16_t cnt) {
+    mp_raise_msg_varg(&mp_type_ValueError,
+        MP_ERROR_TEXT("TCPWM0 counter %u is already in use by another Timer, Counter or PWM instance"), (unsigned)cnt);
+}
+
+uint32_t tcpwm_get_max_period(uint8_t id) {
+    return tcpwm_obj[id].period_max;
+}
+
+tcpwm_obj_t *tcpwm_obj_alloc(uint8_t id, mp_obj_t owner, tcpwm_owner_irq_handler_t handler) {
+    tcpwm_obj_t *obj = &tcpwm_obj[id];
+    if (obj->owner != MP_OBJ_NULL) {
+        tcpwm_raise_in_use(obj->cnt);
+    }
+    tcpwm_slave_init(obj->clk);
+    obj->owner = owner;
+    obj->owner_handler = handler;
+    return obj;
+}
+
+void tcpwm_obj_free(tcpwm_obj_t *obj) {
+    if (obj->owner == MP_OBJ_NULL) {
+        return;
+    }
+    tcpwm_irq_deinit(obj);
+    tcpwm_clock_deinit(obj);
+    obj->owner = MP_OBJ_NULL;
+    obj->owner_handler = NULL;
+    tcpwm_slave_deinit();
+}
+
+void tcpwm_clock_init(tcpwm_obj_t *obj, uint32_t target_hz) {
+    if (obj->pclk_div != NULL) {
+        return;
+    }
+    uint32_t clk_freq = pclk_div_get_input_freq(obj->clk);
+    if (clk_freq == 0U) {
+        mp_raise_ValueError(MP_ERROR_TEXT("failed to get TCPWM input clock"));
+    }
+
+    // Fractional divider: f_out = f_in / ((divider + 1) + frac / 32).
+    // Pick the smallest divisor that keeps f_out at or below target_hz.
+    uint64_t scaled_div = ((uint64_t)clk_freq * 32ULL + target_hz - 1ULL) / target_hz;
+    if (scaled_div < 32ULL) {
+        scaled_div = 32ULL;
+    }
+    uint32_t divider = (uint32_t)(scaled_div / 32ULL) - 1U;
+    uint8_t divider_frac = (uint8_t)(scaled_div % 32ULL);
+
+    pclk_div_obj_t *div = pclk_div_init(obj->clk, divider, divider_frac);
+    if (div == NULL) {
+        mp_raise_ValueError(MP_ERROR_TEXT("TCPWM clock dividers exhausted"));
+    }
+    obj->pclk_div = div;
+}
+
+void tcpwm_clock_deinit(tcpwm_obj_t *obj) {
+    if (obj->pclk_div == NULL) {
+        return;
+    }
+    pclk_div_obj_t *div = obj->pclk_div;
+    obj->pclk_div = NULL;
+    pclk_div_deinit(div);
+}
+
+void tcpwm_irq_init(tcpwm_obj_t *obj) {
+    sys_int_init(&obj->irq);
+}
+
+void tcpwm_irq_deinit(tcpwm_obj_t *obj) {
+    sys_int_deinit(&obj->irq);
+}
+
+/******************************************************************************/
+// Legacy API by counter number, for Counter and PWM.
+
+// Map a TCPWM0 counter number to its id. Returns -1 if the counter is not available.
+#define TCPWM_COUNTER_INDEX_CASE(_idx, _grp, _cnt) case _cnt: \
+        return _idx;
+static int tcpwm_id_from_counter(uint32_t counter_num) {
     // All the device counters (from the PDL) must be collected by make-pins.py.
-    MP_STATIC_ASSERT(MICROPY_PY_MACHINE_TCPWM0_NUM_COUNTERS == TCPWM_GRP_NR0_GRP_GRP_CNT_NR + TCPWM_GRP_NR1_GRP_GRP_CNT_NR);
+    MP_STATIC_ASSERT(TCPWM_NUM_ENTRIES == TCPWM_GRP_NR0_GRP_GRP_CNT_NR + TCPWM_GRP_NR1_GRP_GRP_CNT_NR);
 
     switch (counter_num) {
         MICROPY_PY_MACHINE_TCPWM0_FOR_ALL_COUNTERS(TCPWM_COUNTER_INDEX_CASE)
@@ -67,170 +197,60 @@ static int machine_tcpwm_counter_to_index(uint32_t counter_num) {
 }
 #undef TCPWM_COUNTER_INDEX_CASE
 
-static MP_NORETURN void machine_tcpwm_counter_raise_not_supported(uint32_t counter_num) {
-    mp_raise_msg_varg(&mp_type_ValueError,
-        MP_ERROR_TEXT("TCPWM0 counter %lu is not supported"), counter_num);
-}
-
-// Convert a Python object representing a TCPWM0 counter ID to its integer ID.
-mp_int_t machine_tcpwm_id_from_obj(mp_obj_t id_in, qstr name) {
-    if (!mp_obj_is_int(id_in)) {
-        mp_raise_msg_varg(&mp_type_TypeError, MP_ERROR_TEXT("%q id must be an integer"), name);
-    }
-    mp_int_t id = mp_obj_get_int(id_in);
-    if (id < 0 || id >= MICROPY_PY_MACHINE_TCPWM0_NUM_COUNTERS) {
-        mp_raise_msg_varg(&mp_type_ValueError, MP_ERROR_TEXT("%q id must be in range 0-%d"),
-            name, MICROPY_PY_MACHINE_TCPWM0_NUM_COUNTERS - 1);
-    }
-    return id;
-}
-
-// Map a TCPWM0 counter index to its corresponding counter number.
-#define TCPWM_COUNTER_NUM_ENTRY(idx, grp, cnt) [idx] = cnt,
-static const uint32_t machine_tcpwm0_counter_num[MICROPY_PY_MACHINE_TCPWM0_NUM_COUNTERS] = {
-    MICROPY_PY_MACHINE_TCPWM0_FOR_ALL_COUNTERS(TCPWM_COUNTER_NUM_ENTRY)
-};
-#undef TCPWM_COUNTER_NUM_ENTRY
-
-// Get the counter number for a given TCPWM0 counter index.
-uint32_t machine_tcpwm_counter_num(size_t idx) {
-    if (idx >= MICROPY_PY_MACHINE_TCPWM0_NUM_COUNTERS) {
+static tcpwm_obj_t *tcpwm_obj_from_counter(uint32_t counter_num) {
+    int id = tcpwm_id_from_counter(counter_num);
+    if (id < 0) {
         mp_raise_msg_varg(&mp_type_ValueError,
-            MP_ERROR_TEXT("TCPWM0 counter index %u is not supported"), (unsigned)idx);
+            MP_ERROR_TEXT("TCPWM0 counter %lu is not supported"), counter_num);
     }
-    return machine_tcpwm0_counter_num[idx];
+    return &tcpwm_obj[id];
 }
 
 bool machine_tcpwm_counter_try_alloc(uint32_t counter_num, mp_obj_t owner) {
-    int idx = machine_tcpwm_counter_to_index(counter_num);
-    if (idx < 0) {
+    int id = tcpwm_id_from_counter(counter_num);
+    if (id < 0) {
         return false;
     }
-    if (machine_tcpwm0_counter[idx] == owner) {
+    tcpwm_obj_t *obj = &tcpwm_obj[id];
+    if (obj->owner == owner) {
         return true;
     }
-    if (machine_tcpwm0_counter[idx] != MP_OBJ_NULL) {
+    if (obj->owner != MP_OBJ_NULL) {
         return false;
     }
-    machine_tcpwm0_counter[idx] = owner;
+    // The legacy owners manage their own clock, slave and IRQ.
+    obj->owner = owner;
+    obj->owner_handler = NULL;
     return true;
 }
 
 void machine_tcpwm_counter_alloc(uint32_t counter_num, mp_obj_t owner) {
-    if (machine_tcpwm_counter_to_index(counter_num) < 0) {
-        machine_tcpwm_counter_raise_not_supported(counter_num);
-    }
+    tcpwm_obj_t *obj = tcpwm_obj_from_counter(counter_num);
     if (!machine_tcpwm_counter_try_alloc(counter_num, owner)) {
-        mp_raise_msg_varg(&mp_type_ValueError,
-            MP_ERROR_TEXT("TCPWM0 counter %lu is already in use by another Timer, Counter or PWM instance"), counter_num);
+        tcpwm_raise_in_use(obj->cnt);
     }
 }
 
 void machine_tcpwm_counter_free(uint32_t counter_num, mp_obj_t owner) {
-    int idx = machine_tcpwm_counter_to_index(counter_num);
-    if (idx < 0) {
-        return;
-    }
-    if (machine_tcpwm0_counter[idx] == owner) {
-        machine_tcpwm0_counter[idx] = MP_OBJ_NULL;
+    int id = tcpwm_id_from_counter(counter_num);
+    if (id >= 0 && tcpwm_obj[id].owner == owner) {
+        tcpwm_obj[id].owner = MP_OBJ_NULL;
+        tcpwm_obj[id].owner_handler = NULL;
     }
 }
 
-#define TCPWM_PCLK_CASE(idx, grp, cnt) case cnt: \
-        return PCLK_TCPWM0_CLOCK_COUNTER_EN##cnt;
 en_clk_dst_t machine_tcpwm_counter_pclk(uint32_t counter_num) {
-    switch (counter_num) {
-        MICROPY_PY_MACHINE_TCPWM0_FOR_ALL_COUNTERS(TCPWM_PCLK_CASE)
-        default:
-            machine_tcpwm_counter_raise_not_supported(counter_num);
-    }
+    return tcpwm_obj_from_counter(counter_num)->clk;
 }
-#undef TCPWM_PCLK_CASE
 
-// The maximum period of a counter is given by the counter width of its group.
-#define TCPWM_GRP_PERIOD_MAX(grp) ((uint32_t)((1ULL << TCPWM_GRP_NR##grp##_CNT_GRP_CNT_WIDTH) - 1ULL))
-#define TCPWM_PERIOD_MAX_CASE(idx, grp, cnt) case cnt: \
-        return TCPWM_GRP_PERIOD_MAX(grp);
 uint32_t machine_tcpwm_counter_period_max(uint32_t counter_num) {
-    switch (counter_num) {
-        MICROPY_PY_MACHINE_TCPWM0_FOR_ALL_COUNTERS(TCPWM_PERIOD_MAX_CASE)
-        default:
-            machine_tcpwm_counter_raise_not_supported(counter_num);
-    }
+    return tcpwm_obj_from_counter(counter_num)->period_max;
 }
-#undef TCPWM_PERIOD_MAX_CASE
-#undef TCPWM_GRP_PERIOD_MAX
-
-// return the IRQ number for the given counter.
-#define TCPWM_IRQ_CASE(idx, grp, cnt) case cnt: \
-        return tcpwm_0_interrupts_##cnt##_IRQn;
-IRQn_Type machine_tcpwm_counter_irq(uint32_t counter_num) {
-    switch (counter_num) {
-        MICROPY_PY_MACHINE_TCPWM0_FOR_ALL_COUNTERS(TCPWM_IRQ_CASE)
-        default:
-            machine_tcpwm_counter_raise_not_supported(counter_num);
-    }
-}
-#undef TCPWM_IRQ_CASE
 
 void machine_tcpwm_slave_init(en_clk_dst_t pclk_dst) {
-    pclk_div_slave_init(pclk_dst, CY_MMIO_TCPWM0_PERI_NR, CY_MMIO_TCPWM0_GROUP_NR, CY_MMIO_TCPWM0_SLAVE_NR);
-    machine_tcpwm0_slave_ref_count++;
+    tcpwm_slave_init(pclk_dst);
 }
 
 void machine_tcpwm_slave_deinit(void) {
-    if (machine_tcpwm0_slave_ref_count == 0) {
-        return;
-    }
-    machine_tcpwm0_slave_ref_count--;
-    // Only tear the shared slave down once the last Counter/Timer/PWM using the
-    // TCPWM0 block has been deinitialised.
-    if (machine_tcpwm0_slave_ref_count == 0) {
-        pclk_div_slave_deinit(CY_MMIO_TCPWM0_PERI_NR, CY_MMIO_TCPWM0_GROUP_NR, CY_MMIO_TCPWM0_SLAVE_NR);
-    }
-}
-
-// Initialize the TCPWM clock with the given PCLK destination and target frequency.
-// Returns a pointer to the PCLK divider object.
-pclk_div_obj_t *machine_tcpwm_clock_init(en_clk_dst_t pclk_dst, uint32_t target_hz) {
-    machine_tcpwm_slave_init(pclk_dst);
-
-    pclk_div_obj_t *pclk_div = NULL;
-    nlr_buf_t nlr;
-    if (nlr_push(&nlr) == 0) {
-        uint32_t clk_freq = pclk_div_get_input_freq(pclk_dst);
-        if (clk_freq == 0U) {
-            mp_raise_ValueError(MP_ERROR_TEXT("failed to get TCPWM input clock"));
-        }
-
-        // Fractional divider: f_out = f_in / ((divider + 1) + frac / 32).
-        // Pick the smallest divisor that keeps f_out at or below target_hz.
-        uint64_t scaled_div = ((uint64_t)clk_freq * 32ULL + target_hz - 1ULL) / target_hz;
-        if (scaled_div < 32ULL) {
-            scaled_div = 32ULL;
-        }
-        uint32_t divider = (uint32_t)(scaled_div / 32ULL) - 1U;
-        uint8_t divider_frac = (uint8_t)(scaled_div % 32ULL);
-
-        pclk_div = pclk_div_init(pclk_dst, divider, divider_frac);
-        if (pclk_div == NULL) {
-            mp_raise_ValueError(MP_ERROR_TEXT("TCPWM clock dividers exhausted"));
-        }
-        nlr_pop();
-    } else {
-        // Release the slave reference taken above, so a failed init leaves nothing claimed.
-        machine_tcpwm_slave_deinit();
-        nlr_jump(nlr.ret_val);
-    }
-    return pclk_div;
-}
-
-void machine_tcpwm_clock_deinit(pclk_div_obj_t **pclk_div) {
-    if (*pclk_div == NULL) {
-        return;
-    }
-    pclk_div_obj_t *div = *pclk_div;
-    *pclk_div = NULL;
-    pclk_div_deinit(div);
-    machine_tcpwm_slave_deinit();
+    tcpwm_slave_deinit();
 }
