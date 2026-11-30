@@ -36,3 +36,5 @@ default_soft: OK
 hard_true tested: OK
 hard_bool_validation: OK
 hard_bool_values: OK
+hard_false_can_allocate: OK
+hard_true_cannot_allocate: OK
