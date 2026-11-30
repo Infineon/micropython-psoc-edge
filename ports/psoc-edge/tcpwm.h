@@ -24,39 +24,58 @@
  * THE SOFTWARE.
  */
 
-#ifndef MICROPY_INCLUDED_PSOC_EDGE_MACHINE_TCPWM_H
-#define MICROPY_INCLUDED_PSOC_EDGE_MACHINE_TCPWM_H
+#ifndef MICROPY_INCLUDED_PSOC_EDGE_TCPWM_H
+#define MICROPY_INCLUDED_PSOC_EDGE_TCPWM_H
 
+#include <stdbool.h>
 #include "py/obj.h"
 #include "cy_sysclk.h"
 #include "cy_device_headers.h"
-#include <stdbool.h>
 #include "clk.h"
+#include "sys_int.h"
 #include "genhdr/pins_af.h"
 
-// Validates a Timer/Counter id object and returns it as a counter index.
-mp_int_t machine_tcpwm_id_from_obj(mp_obj_t id_in, qstr name);
+// Number of TCPWM0 counters, addressed by an id 0 to TCPWM_NUM_ENTRIES - 1.
+#define TCPWM_NUM_ENTRIES (MICROPY_PY_MACHINE_TCPWM0_NUM_COUNTERS)
 
-// Maps a counter index (0 to MICROPY_PY_MACHINE_TCPWM0_NUM_COUNTERS - 1)
-// to its TCPWM0 counter number.
-uint32_t machine_tcpwm_counter_num(size_t idx);
+typedef void (*tcpwm_owner_irq_handler_t)(mp_obj_t owner);
 
-// Claiming a counter already owned by the same owner succeeds.
+typedef struct _tcpwm_obj_t {
+    uint8_t id;                             // 0 to TCPWM_NUM_ENTRIES - 1
+    uint16_t cnt;                           // TCPWM0 counter number (0-7, 256-279)
+    TCPWM_Type *tcpwm;
+    en_clk_dst_t clk;
+    uint32_t period_max;                    // given by the counter width of its group
+    pclk_div_obj_t *pclk_div;
+    sys_int_cfg_t irq;
+    mp_obj_t owner;
+    tcpwm_owner_irq_handler_t owner_handler;
+} tcpwm_obj_t;
+
+uint32_t tcpwm_get_max_period(uint8_t id);
+
+// Claims the counter for owner, whose handler is called on the counter interrupt.
+// Raises if the counter is already in use.
+tcpwm_obj_t *tcpwm_obj_alloc(uint8_t id, mp_obj_t owner, tcpwm_owner_irq_handler_t handler);
+// Disables the interrupt and releases the clock and the counter.
+void tcpwm_obj_free(tcpwm_obj_t *obj);
+
+// Assigns a clock divider giving the highest counter clock not above target_hz.
+// Does nothing if a divider is already assigned.
+void tcpwm_clock_init(tcpwm_obj_t *obj, uint32_t target_hz);
+void tcpwm_clock_deinit(tcpwm_obj_t *obj);
+
+void tcpwm_irq_init(tcpwm_obj_t *obj);
+void tcpwm_irq_deinit(tcpwm_obj_t *obj);
+
+// Legacy API by counter number, used by Counter and PWM until they move to
+// tcpwm_obj_t. It shares the same ownership state as tcpwm_obj_alloc().
 void machine_tcpwm_counter_alloc(uint32_t counter_num, mp_obj_t owner);
 bool machine_tcpwm_counter_try_alloc(uint32_t counter_num, mp_obj_t owner);
 void machine_tcpwm_counter_free(uint32_t counter_num, mp_obj_t owner);
 en_clk_dst_t machine_tcpwm_counter_pclk(uint32_t counter_num);
 uint32_t machine_tcpwm_counter_period_max(uint32_t counter_num);
-IRQn_Type machine_tcpwm_counter_irq(uint32_t counter_num);
-
 void machine_tcpwm_slave_init(en_clk_dst_t pclk_dst);
 void machine_tcpwm_slave_deinit(void);
 
-// Enables the TCPWM0 slave and assigns a clock divider to pclk_dst, giving the
-// highest counter clock not above target_hz. Raises on failure, leaving nothing claimed.
-pclk_div_obj_t *machine_tcpwm_clock_init(en_clk_dst_t pclk_dst, uint32_t target_hz);
-// Releases the divider and the TCPWM0 slave, and sets *pclk_div to NULL.
-// Does nothing if *pclk_div is already NULL.
-void machine_tcpwm_clock_deinit(pclk_div_obj_t **pclk_div);
-
-#endif // MICROPY_INCLUDED_PSOC_EDGE_MACHINE_TCPWM_H
+#endif // MICROPY_INCLUDED_PSOC_EDGE_TCPWM_H
