@@ -299,6 +299,28 @@ def test_hard_parameter_checks():
 
     print_result("hard_bool_values", hard_false_ok and hard_true_ok)
 
+    # 5) The callback context follows hard: soft callbacks can allocate, hard ones cannot.
+    can_alloc = [None, None]
+
+    def make_alloc_cb(i):
+        def cb(timer):
+            try:
+                bytearray(1)
+                can_alloc[i] = True
+            except MemoryError:
+                can_alloc[i] = False
+
+        return cb
+
+    for i, hard in enumerate((False, True)):
+        tim_ctx = Timer(1, period=20, mode=Timer.PERIODIC, callback=make_alloc_cb(i), hard=hard)
+        try:
+            time.sleep_ms(100)
+        finally:
+            tim_ctx.deinit()
+    print_result("hard_false_can_allocate", can_alloc[0] is True)
+    print_result("hard_true_cannot_allocate", can_alloc[1] is False)
+
 
 ########## Main Execution ############
 
