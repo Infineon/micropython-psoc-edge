@@ -32,19 +32,14 @@
 #include "py/runtime.h"
 #include "modmachine.h"
 #include "shared/runtime/mpirq.h"
-#include "sys_int.h"
 
-#include "clk.h"
 #include "cy_tcpwm_counter.h"
 #include "cy_tcpwm.h"
 #include "tcpwm.h"
-#include "genhdr/pins_af.h"
 
 // ---------------------------------------------------------------------------
 // Constants
 // ---------------------------------------------------------------------------
-
-#define MACHINE_TIMER_NUM_INSTANCES  MICROPY_PY_MACHINE_TCPWM0_NUM_COUNTERS
 
 // Shared general-purpose timer divider target frequency used by this module.
 #define TIMER_CLK_HZ  (1000000UL)
@@ -65,13 +60,9 @@ typedef struct _machine_timer_obj_t {
     uint8_t id;                  // 0..31
     uint8_t mode;                // TIMER_MODE_ONE_SHOT or TIMER_MODE_PERIODIC
     bool ishard;
-    bool irq_active;             // counter IRQ registered with sys_int
-    uint32_t counter_num;        // TCPWM0 counter number for this id
     uint32_t period_ticks;       // configured period in timer clock ticks, 0 if not started
-    en_clk_dst_t pclk_dst;
-    pclk_div_obj_t *pclk_div;
+    tcpwm_obj_t *tcpwm;          // claimed TCPWM0 counter, NULL after deinit()
     mp_obj_t callback;
-    sys_int_cfg_t irq_cfg;
 } machine_timer_obj_t;
 
 const mp_obj_type_t machine_timer_type;  // forward declaration
@@ -83,37 +74,25 @@ MP_REGISTER_ROOT_POINTER(struct _machine_timer_obj_t *machine_timer_obj[MICROPY_
 // IRQ handling helpers
 // ---------------------------------------------------------------------------
 
-static void machine_timer_isr(machine_timer_obj_t *self) {
-    if (Cy_TCPWM_GetInterruptStatus(TCPWM0, self->counter_num) & CY_TCPWM_INT_ON_TC) {
-        Cy_TCPWM_ClearInterrupt(TCPWM0, self->counter_num, CY_TCPWM_INT_ON_TC);
+// Called by the tcpwm library on the counter interrupt of the owning Timer.
+static void machine_timer_isr(mp_obj_t self_in) {
+    machine_timer_obj_t *self = MP_OBJ_TO_PTR(self_in);
+    TCPWM_Type *base = self->tcpwm->tcpwm;
+    uint32_t cnt = self->tcpwm->cnt;
+
+    if (Cy_TCPWM_GetInterruptStatus(base, cnt) & CY_TCPWM_INT_ON_TC) {
+        Cy_TCPWM_ClearInterrupt(base, cnt, CY_TCPWM_INT_ON_TC);
         if (self->mode == TIMER_MODE_ONE_SHOT) {
-            Cy_TCPWM_Counter_Disable(TCPWM0, self->counter_num);
+            Cy_TCPWM_Counter_Disable(base, cnt);
         }
         if (self->callback != mp_const_none
             && mp_irq_dispatch(self->callback, MP_OBJ_FROM_PTR(self), self->ishard) < 0) {
             // Uncaught exception: stop timer and disable callback to avoid repeated IRQ spam.
-            Cy_TCPWM_Counter_Disable(TCPWM0, self->counter_num);
+            Cy_TCPWM_Counter_Disable(base, cnt);
             self->callback = mp_const_none;
         }
     }
 }
-
-// Generate one IRQ handler per timer id for direct dispatch without scanning.
-#define TIMER_IRQ_HANDLER_DECL(idx, grp, cnt) \
-    static void machine_timer_irq_handler_##idx(void) { \
-        machine_timer_obj_t *self = MP_STATE_PORT(machine_timer_obj[idx]); \
-        if (self != NULL) { \
-            machine_timer_isr(self); \
-        } \
-    }
-MICROPY_PY_MACHINE_TCPWM0_FOR_ALL_COUNTERS(TIMER_IRQ_HANDLER_DECL)
-#undef TIMER_IRQ_HANDLER_DECL
-
-#define TIMER_IRQ_HANDLER_ENTRY(idx, grp, cnt) [idx] = machine_timer_irq_handler_##idx,
-static const cy_israddress machine_timer_irq_handlers[MACHINE_TIMER_NUM_INSTANCES] = {
-    MICROPY_PY_MACHINE_TCPWM0_FOR_ALL_COUNTERS(TIMER_IRQ_HANDLER_ENTRY)
-};
-#undef TIMER_IRQ_HANDLER_ENTRY
 
 // ---------------------------------------------------------------------------
 // Hardware helpers
@@ -122,19 +101,17 @@ static const cy_israddress machine_timer_irq_handlers[MACHINE_TIMER_NUM_INSTANCE
 // Claims the TCPWM0 counter and the id slot for this object. Safe to call
 // repeatedly, and raises if another object owns the counter.
 static void machine_timer_claim(machine_timer_obj_t *self) {
-    machine_tcpwm_counter_alloc(self->counter_num, MP_OBJ_FROM_PTR(self));
+    if (self->tcpwm == NULL) {
+        self->tcpwm = tcpwm_obj_alloc(self->id, MP_OBJ_FROM_PTR(self), machine_timer_isr);
+    }
     MP_STATE_PORT(machine_timer_obj[self->id]) = self;
 }
 
 // Stops the counter and unregisters its IRQ.
 static void machine_timer_stop(machine_timer_obj_t *self) {
-    // Only touch the TCPWM0 block if this timer has its clock configured.
-    if (self->pclk_div != NULL) {
-        Cy_TCPWM_Counter_Disable(TCPWM0, self->counter_num);
-    }
-    if (self->irq_active) {
-        sys_int_deinit(&self->irq_cfg);
-        self->irq_active = false;
+    if (self->tcpwm != NULL) {
+        Cy_TCPWM_Counter_Disable(self->tcpwm->tcpwm, self->tcpwm->cnt);
+        tcpwm_irq_deinit(self->tcpwm);
     }
     self->period_ticks = 0;
 }
@@ -149,9 +126,9 @@ static void machine_timer_start(machine_timer_obj_t *self, uint8_t mode,
     self->callback = callback;
     self->ishard = ishard;
 
-    if (self->pclk_div == NULL) {
-        self->pclk_div = machine_tcpwm_clock_init(self->pclk_dst, TIMER_CLK_HZ);
-    }
+    TCPWM_Type *base = self->tcpwm->tcpwm;
+    uint32_t cnt = self->tcpwm->cnt;
+    tcpwm_clock_init(self->tcpwm, TIMER_CLK_HZ);
 
     // The counter counts 0 → period_reg (inclusive) then fires TC.
     // So period_reg = period_ticks - 1.
@@ -187,23 +164,21 @@ static void machine_timer_start(machine_timer_obj_t *self, uint8_t mode,
         .trigger1Event = CY_TCPWM_CNT_TRIGGER_ON_DISABLED,
     };
 
-    cy_en_tcpwm_status_t result = Cy_TCPWM_Counter_Init(TCPWM0, self->counter_num, &cfg);
+    cy_en_tcpwm_status_t result = Cy_TCPWM_Counter_Init(base, cnt, &cfg);
     if (result != CY_TCPWM_SUCCESS) {
         mp_raise_msg_varg(&mp_type_ValueError,
             MP_ERROR_TEXT("Timer(%u) init failed (PDL error 0x%lx)"),
             (unsigned)self->id, (unsigned long)result);
     }
     // Drop a TC left pending by the previous run, so the new callback is not called early.
-    Cy_TCPWM_ClearInterrupt(TCPWM0, self->counter_num, CY_TCPWM_INT_ON_TC);
+    Cy_TCPWM_ClearInterrupt(base, cnt, CY_TCPWM_INT_ON_TC);
 
     // Register IRQ before enabling so no TC edge is missed.
-    self->irq_cfg.priority = SYS_INT_IRQ_LOWEST_PRIORITY;
-    sys_int_init(&self->irq_cfg);
-    self->irq_active = true;
+    tcpwm_irq_init(self->tcpwm);
 
     self->period_ticks = period_ticks;
-    Cy_TCPWM_Counter_Enable(TCPWM0, self->counter_num);
-    Cy_TCPWM_TriggerReloadOrIndex_Single(TCPWM0, self->counter_num);
+    Cy_TCPWM_Counter_Enable(base, cnt);
+    Cy_TCPWM_TriggerReloadOrIndex_Single(base, cnt);
 }
 
 // ---------------------------------------------------------------------------
@@ -266,7 +241,7 @@ static void machine_timer_init_helper(machine_timer_obj_t *self,
     }
 
     // Group 1 counters are 16-bit; reject values that would overflow their period register.
-    uint32_t period_max = machine_tcpwm_counter_period_max(self->counter_num);
+    uint32_t period_max = tcpwm_get_max_period(self->id);
     if (period_ticks_64 > period_max) {
         mp_raise_msg_varg(&mp_type_ValueError,
             MP_ERROR_TEXT("16-bit Timer(%u) period exceeds %lu ticks; use a shorter period/higher freq, or use a 32-bit Timer (id 0-7)"),
@@ -286,10 +261,12 @@ static void machine_timer_init_helper(machine_timer_obj_t *self,
 static mp_obj_t machine_timer_deinit(mp_obj_t self_in) {
     machine_timer_obj_t *self = MP_OBJ_TO_PTR(self_in);
     machine_timer_stop(self);
-    machine_tcpwm_clock_deinit(&self->pclk_div);
+    if (self->tcpwm != NULL) {
+        tcpwm_obj_free(self->tcpwm);
+        self->tcpwm = NULL;
+    }
     self->callback = mp_const_none;
     self->ishard = false;
-    machine_tcpwm_counter_free(self->counter_num, MP_OBJ_FROM_PTR(self));
     // A stale object must not release a newer Timer created for the same id.
     if (MP_STATE_PORT(machine_timer_obj[self->id]) == self) {
         MP_STATE_PORT(machine_timer_obj[self->id]) = NULL;
@@ -309,7 +286,14 @@ static mp_obj_t machine_timer_make_new(const mp_obj_type_t *type,
 
     mp_arg_check_num(n_args, n_kw, 1, MP_OBJ_FUN_ARGS_MAX, true);
 
-    mp_int_t id = machine_tcpwm_id_from_obj(args[0], MP_QSTR_Timer);
+    if (!mp_obj_is_int(args[0])) {
+        mp_raise_TypeError(MP_ERROR_TEXT("Timer id must be an integer"));
+    }
+    mp_int_t id = mp_obj_get_int(args[0]);
+    if (id < 0 || id >= TCPWM_NUM_ENTRIES) {
+        mp_raise_msg_varg(&mp_type_ValueError,
+            MP_ERROR_TEXT("Timer id must be in range 0-%d"), TCPWM_NUM_ENTRIES - 1);
+    }
 
     machine_timer_obj_t *self = MP_STATE_PORT(machine_timer_obj[id]);
     bool is_new_obj = (self == NULL);
@@ -318,15 +302,9 @@ static mp_obj_t machine_timer_make_new(const mp_obj_type_t *type,
         self->id = (uint8_t)id;
         self->mode = TIMER_MODE_PERIODIC;
         self->ishard = false;
-        self->irq_active = false;
-        self->counter_num = machine_tcpwm_counter_num(id);
         self->period_ticks = 0;
-        self->pclk_dst = machine_tcpwm_counter_pclk(self->counter_num);
-        self->pclk_div = NULL;
+        self->tcpwm = NULL;
         self->callback = mp_const_none;
-        self->irq_cfg.irq_num = machine_tcpwm_counter_irq(self->counter_num);
-        self->irq_cfg.priority = SYS_INT_IRQ_LOWEST_PRIORITY;
-        self->irq_cfg.handler = machine_timer_irq_handlers[id];
     }
 
     nlr_buf_t nlr;
@@ -383,7 +361,7 @@ static void machine_timer_print(const mp_print_t *print, mp_obj_t self_in,
 // ---------------------------------------------------------------------------
 
 void machine_timer_deinit_all(void) {
-    for (uint8_t i = 0; i < MACHINE_TIMER_NUM_INSTANCES; i++) {
+    for (uint8_t i = 0; i < TCPWM_NUM_ENTRIES; i++) {
         machine_timer_obj_t *self = MP_STATE_PORT(machine_timer_obj[i]);
         if (self != NULL) {
             machine_timer_deinit(MP_OBJ_FROM_PTR(self));
