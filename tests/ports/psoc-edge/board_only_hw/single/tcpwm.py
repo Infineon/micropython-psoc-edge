@@ -1,4 +1,4 @@
-from machine import PWM, Timer
+from machine import Counter, PWM, Timer
 
 
 def timer_noop_cb(timer):
@@ -55,3 +55,22 @@ try:
         print("timer_vs_pwm_conflict:", e)
 finally:
     pwm_owner.deinit()
+
+# Counter/Timer ownership conflict on the same TCPWM instance, in both directions.
+timer_owner = Timer(3)
+try:
+    try:
+        Counter(3)
+    except ValueError as e:
+        print("counter_vs_timer_conflict:", e)
+finally:
+    timer_owner.deinit()
+
+counter_owner = Counter(3)
+try:
+    try:
+        Timer(3)
+    except ValueError as e:
+        print("timer_vs_counter_conflict:", e)
+finally:
+    counter_owner.deinit()
