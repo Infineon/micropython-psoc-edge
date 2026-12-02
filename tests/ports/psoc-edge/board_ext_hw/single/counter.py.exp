@@ -38,7 +38,13 @@ irq_index_cb: True
 irq_bad_handler: handler must be None or callable
 irq_not_initialised: not initialised
 match_pin_not_supported: match_pin not supported
-duplicate_counter_id: Counter(6) already created.
+id_only: Counter(id=10) True
+id_only_value: not initialised
+same_id_reinit: True Counter(id=10, src=P11_1, edge=Counter.RISING, direction=Counter.UP)
+init_after_deinit: True True
+failed_init: invalid edge
+failed_init_keeps_counting: True
+unreferenced_counter_running: True
 hard_callback_fires: True
 hard_cannot_allocate: True
 soft_callback_fires: True
