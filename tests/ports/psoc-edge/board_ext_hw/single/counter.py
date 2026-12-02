@@ -1,4 +1,5 @@
 from machine import Counter, Pin
+import gc
 import time
 
 
@@ -266,12 +267,44 @@ expect_not_implemented_error(
     "match_pin_not_supported:", lambda: Counter(7, src=Pin(PIN_IN), match_pin=Pin(PIN_INVALID))
 )
 
-# Test duplicate counter ID. The second instantiation should raise a ValueError.
-c_dup = Counter(6, src=Pin(PIN_IN))
-try:
-    expect_value_error("duplicate_counter_id:", lambda: Counter(6, src=Pin(PIN_IN)))
-finally:
-    c_dup.deinit()
+# Counter id/init lifecycle: id only, reuse, init() after deinit(), failed init(), GC.
+rolls = [0]
+
+
+def inc(_):
+    rolls[0] += 1
+
+
+def test_counter_lifecycle():
+    # Pin() resets the pin to GPIO, so reuse one object to keep the src routing.
+    src = Pin(PIN_IN)
+    c = Counter(10)
+    print("id_only:", c, Counter(10) is c)
+    expect_runtime_error("id_only_value:", c.value)
+    c.deinit()
+    c.init(src=src)
+    print("same_id_reinit:", Counter(10, src=src, max=5) is c, c)
+    prime_counter(c, pin_out)
+    c.irq(handler=inc, trigger=Counter.IRQ_ROLL_OVER)
+    pulse(pin_out, 12)
+    time.sleep_ms(20)
+    print("init_after_deinit:", close_to(c.value(), 12), rolls[0] >= 1)
+    expect_value_error("failed_init:", lambda: c.init(src=src, edge=3))
+    c.value(0)
+    time.sleep_ms(2)
+    pulse(pin_out, 10)
+    print("failed_init_keeps_counting:", close_to(c.value(), 10))
+    c.deinit()
+    Counter(11, src=src, max=5).irq(handler=inc, trigger=Counter.IRQ_ROLL_OVER)
+    gc.collect()
+    rolls[0] = 0
+    pulse(pin_out, 12)
+    time.sleep_ms(20)
+    print("unreferenced_counter_running:", rolls[0] >= 1)
+    Counter(11).deinit()
+
+
+test_counter_lifecycle()
 
 # Test hard parameter: verify hard IRQ callbacks work correctly.
 # Use pre-allocated list to track callback behavior
