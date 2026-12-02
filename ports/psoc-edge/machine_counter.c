@@ -34,23 +34,13 @@
 #include "tcpwm.h"
 
 #include "cy_gpio.h"
-#include "cy_sysclk.h"
 #include "cy_trigmux.h"
 #include "cy_tcpwm_counter.h"
 #include "cy_tcpwm.h"
-#include "clk.h"
-
-#include "genhdr/pins_af.h"
-#include "sys_int.h"
 
 // Reuse machine.Pin IRQ API to implement Counter index input callbacks.
 extern mp_obj_t machine_pin_irq(size_t n_args, const mp_obj_t *pos_args, mp_map_t *kw_args);
 
-// Forward declaration so init-failure path can reuse deinit logic.
-static mp_obj_t machine_counter_deinit(mp_obj_t self_in);
-
-// Number of Counter object slots supported by this port.
-#define MACHINE_COUNTER_NUM_INSTANCES  MICROPY_PY_MACHINE_TCPWM0_NUM_COUNTERS
 // Shared TCPWM source clock frequency used by Counter.
 #define COUNTER_CLK_HZ                 (1000000UL)
 // Value used to disable optional TCPWM trigger inputs.
@@ -79,10 +69,8 @@ typedef enum {
 
 typedef struct _machine_counter_obj_t {
     mp_obj_base_t base;
-    uint8_t id;
-    uint32_t counter_num;
-    en_clk_dst_t pclk_dst;
-    pclk_div_obj_t *pclk_div;
+    uint8_t id;                  // 0..31
+    tcpwm_obj_t *tcpwm;          // claimed TCPWM0 counter, NULL after deinit()
     mp_hal_pin_obj_t src_pin;
     mp_hal_pin_obj_t index_pin;
     mp_hal_pin_obj_t reset_pin;
@@ -101,67 +89,15 @@ typedef struct _machine_counter_obj_t {
     mp_irq_obj_t *mp_irq_obj;
     mp_uint_t mp_irq_flags;
     mp_uint_t mp_irq_trigger;
-    sys_int_cfg_t irq_cfg;
-    bool irq_active;
-    bool configured;
+    bool configured;             // true while counting, false before init() and after deinit()
 } machine_counter_obj_t;
 
-// One Counter object per hardware id.
-static machine_counter_obj_t *counter_obj[MACHINE_COUNTER_NUM_INSTANCES] = { NULL };
-
-// ---------------------------------------------------------------------------
-// Per-ID hardware mapping from the generated TCPWM0 counters.
-// Macro is defined in pins_af.h as MICROPY_PY_MACHINE_TCPWM0_FOR_ALL_COUNTERS(DO).
-// Each entry: DO(idx, grp, cnt)
-// ---------------------------------------------------------------------------
-
-// Expands generated counters into id->hardware-counter lookup.
-#define COUNTER_HW_ENTRY(idx, grp, cnt) [idx] = cnt,
-static const uint32_t counter_hw[MACHINE_COUNTER_NUM_INSTANCES] = {
-    MICROPY_PY_MACHINE_TCPWM0_FOR_ALL_COUNTERS(COUNTER_HW_ENTRY)
-};
-#undef COUNTER_HW_ENTRY
-
-// Expands generated counters into id->output-trigger-line lookup.
-#define COUNTER_OUT_TRIG_ENTRY(idx, grp, cnt) [idx] = PERI_0_TRIG_OUT_MUX_3_TCPWM0_ONE_CNT_TR_IN##cnt,
-static const uint32_t counter_out_trig[MACHINE_COUNTER_NUM_INSTANCES] = {
-    MICROPY_PY_MACHINE_TCPWM0_FOR_ALL_COUNTERS(COUNTER_OUT_TRIG_ENTRY)
-};
-#undef COUNTER_OUT_TRIG_ENTRY
-
-// Expands generated counters into id->counter-IRQ lookup.
-#define COUNTER_IRQ_ENTRY(idx, grp, cnt) [idx] = tcpwm_0_interrupts_##cnt##_IRQn,
-static const IRQn_Type counter_irq[MACHINE_COUNTER_NUM_INSTANCES] = {
-    MICROPY_PY_MACHINE_TCPWM0_FOR_ALL_COUNTERS(COUNTER_IRQ_ENTRY)
-};
-#undef COUNTER_IRQ_ENTRY
+// One Counter object per id, kept alive by the GC as a root pointer.
+MP_REGISTER_ROOT_POINTER(struct _machine_counter_obj_t *machine_counter_obj[MICROPY_PY_MACHINE_TCPWM0_NUM_COUNTERS]);
 
 // ---------------------------------------------------------------------------
 // Core Helpers
 // ---------------------------------------------------------------------------
-
-// Configure the peripheral clock divider for this Counter instance.
-// The Counter base clock is fixed (COUNTER_CLK_HZ), so once a divider has been
-// allocated it is reused on subsequent init() calls (no re-init).
-static void machine_counter_configure_clock(machine_counter_obj_t *self) {
-    if (self->pclk_div != NULL) {
-        return;
-    }
-
-    machine_tcpwm_slave_init(self->pclk_dst);
-
-    uint32_t clk_freq = pclk_div_get_input_freq(self->pclk_dst);
-    if (clk_freq == 0U) {
-        mp_raise_ValueError(MP_ERROR_TEXT("failed to get counter input clock"));
-    }
-
-    uint32_t divider = (clk_freq / COUNTER_CLK_HZ) - 1U;
-
-    self->pclk_div = pclk_div_init(self->pclk_dst, divider, 0);
-    if (self->pclk_div == NULL) {
-        mp_raise_ValueError(MP_ERROR_TEXT("Counter clock dividers exhausted"));
-    }
-}
 
 /**
  * TODO:
@@ -186,11 +122,6 @@ static void machine_counter_restore_src_pin(machine_counter_obj_t *self) {
     // Use mphalport abstraction to restore pin to input mode (GPIO, high-impedance)
     mp_hal_pin_input(self->src_pin);
     self->src_pin = NULL;
-}
-
-// Disable the underlying TCPWM counter channel.
-static void machine_counter_stop_hw(machine_counter_obj_t *self) {
-    Cy_TCPWM_Counter_Disable(TCPWM0, self->counter_num);
 }
 
 // Disable index/reset pin IRQs (if configured) and release pin ownership.
@@ -224,12 +155,15 @@ static void machine_counter_disable_aux_irqs(machine_counter_obj_t *self) {
     self->reset_irq_obj = MP_OBJ_NULL;
 }
 
-// Disable and unregister the counter IRQ if it is currently active.
-static void machine_counter_stop_irq(machine_counter_obj_t *self) {
-    if (self->irq_active) {
-        sys_int_deinit(&self->irq_cfg);
-        self->irq_active = false;
+// Stops the counter, unregisters its IRQ and releases the src, index and reset pins.
+static void machine_counter_stop(machine_counter_obj_t *self) {
+    self->configured = false;
+    if (self->tcpwm != NULL) {
+        Cy_TCPWM_Counter_Disable(self->tcpwm->tcpwm, self->tcpwm->cnt);
+        tcpwm_irq_deinit(self->tcpwm);
     }
+    machine_counter_disable_aux_irqs(self);
+    machine_counter_restore_src_pin(self);
 }
 
 // Return the cycles counter as signed 16-bit value.
@@ -261,11 +195,14 @@ static inline uint32_t machine_counter_interrupt_mask(const machine_counter_obj_
 }
 
 static inline void machine_counter_apply_interrupt_mask(const machine_counter_obj_t *self) {
-    Cy_TCPWM_SetInterruptMask(TCPWM0, self->counter_num, machine_counter_interrupt_mask(self));
+    // irq().trigger() can be called after deinit(), when no counter is claimed.
+    if (self->tcpwm != NULL) {
+        Cy_TCPWM_SetInterruptMask(self->tcpwm->tcpwm, self->tcpwm->cnt, machine_counter_interrupt_mask(self));
+    }
 }
 
 static inline void clear_counter_irqs(const machine_counter_obj_t *self, uint32_t mask) {
-    Cy_TCPWM_ClearInterrupt(TCPWM0, self->counter_num, mask);
+    Cy_TCPWM_ClearInterrupt(self->tcpwm->tcpwm, self->tcpwm->cnt, mask);
 }
 
 // Increment/decrement cycles counter with 16-bit wrap semantics.
@@ -328,9 +265,11 @@ static inline void machine_counter_irq_raise(machine_counter_obj_t *self, mp_uin
     }
 }
 
-// Counter terminal-count ISR: track wrap events in software cycles.
-static void machine_counter_isr(machine_counter_obj_t *self) {
-    uint32_t status = Cy_TCPWM_GetInterruptStatus(TCPWM0, self->counter_num);
+// Called by the tcpwm library on the counter interrupt of the owning Counter.
+// Tracks wrap events in software cycles.
+static void machine_counter_isr(mp_obj_t self_in) {
+    machine_counter_obj_t *self = MP_OBJ_TO_PTR(self_in);
+    uint32_t status = Cy_TCPWM_GetInterruptStatus(self->tcpwm->tcpwm, self->tcpwm->cnt);
 
     if (status & CY_TCPWM_INT_ON_CC0) {
         clear_counter_irqs(self, CY_TCPWM_INT_ON_CC0);
@@ -361,135 +300,65 @@ static inline void machine_counter_on_aux_event(machine_counter_obj_t *self, boo
         // Update cycles counter on index pin rising edge.
         machine_counter_cycles_step(self);
     }
-    Cy_TCPWM_Counter_SetCounter(TCPWM0, self->counter_num, 0);
+    Cy_TCPWM_Counter_SetCounter(self->tcpwm->tcpwm, self->tcpwm->cnt, 0);
     clear_counter_irqs(self, CY_TCPWM_INT_ON_TC | CY_TCPWM_INT_ON_CC0);
     MICROPY_END_ATOMIC_SECTION(irq_state);
     machine_counter_irq_raise(self, irq_flag);
 }
 
-// -------------------------------------------------------------------------- //
-// Generated IRQ/Callback Dispatch Tables
-// -------------------------------------------------------------------------- //
+// ---------------------------------------------------------------------------
+// Index/reset pin callbacks
+// ---------------------------------------------------------------------------
 
-// Generate one IRQ handler per Counter id for direct dispatch.
-#define COUNTER_IRQ_HANDLER_DECL(idx, grp, cnt) \
-    static void machine_counter_irq_handler_##idx(void) { \
-        machine_counter_obj_t *self = counter_obj[idx]; \
-        if (self != NULL) { \
-            machine_counter_isr(self); \
-        } \
+// Callbacks for machine.Pin.irq(), bound to the Counter object.
+static mp_obj_t machine_counter_index_handler(mp_obj_t self_in, mp_obj_t pin_in) {
+    (void)pin_in;
+    machine_counter_obj_t *self = MP_OBJ_TO_PTR(self_in);
+    if (self->index_pin != NULL) {
+        machine_counter_on_aux_event(self, true, MACHINE_COUNTER_IRQ_INDEX);
     }
-MICROPY_PY_MACHINE_TCPWM0_FOR_ALL_COUNTERS(COUNTER_IRQ_HANDLER_DECL)
-#undef COUNTER_IRQ_HANDLER_DECL
+    return mp_const_none;
+}
+static MP_DEFINE_CONST_FUN_OBJ_2(machine_counter_index_handler_obj, machine_counter_index_handler);
 
-// Generate one IRQ handler entry per Counter id for direct dispatch.
-#define COUNTER_IRQ_HANDLER_ENTRY(idx, grp, cnt) [idx] = machine_counter_irq_handler_##idx,
-static const cy_israddress machine_counter_irq_handlers[MACHINE_COUNTER_NUM_INSTANCES] = {
-    MICROPY_PY_MACHINE_TCPWM0_FOR_ALL_COUNTERS(COUNTER_IRQ_HANDLER_ENTRY)
-};
-#undef COUNTER_IRQ_HANDLER_ENTRY
-// -------------------------------------------------------------------------- //
-
-// -------------------------------------------------------------------------- //
-// Generate one index callback per Counter id (bound through machine.Pin.irq).
-#define COUNTER_INDEX_HANDLER_DECL(idx, grp, cnt) \
-    static mp_obj_t machine_counter_index_handler_##idx(mp_obj_t pin_in) { \
-        (void)pin_in; \
-        machine_counter_obj_t *self = counter_obj[idx]; \
-        if (self != NULL && self->index_pin != NULL) { \
-            machine_counter_on_aux_event(self, true, MACHINE_COUNTER_IRQ_INDEX); \
-        } \
-        return mp_const_none; \
+static mp_obj_t machine_counter_reset_handler(mp_obj_t self_in, mp_obj_t pin_in) {
+    (void)pin_in;
+    machine_counter_obj_t *self = MP_OBJ_TO_PTR(self_in);
+    if (self->reset_pin != NULL) {
+        machine_counter_on_aux_event(self, false, MACHINE_COUNTER_IRQ_RESET);
     }
-MICROPY_PY_MACHINE_TCPWM0_FOR_ALL_COUNTERS(COUNTER_INDEX_HANDLER_DECL)
-#undef COUNTER_INDEX_HANDLER_DECL
+    return mp_const_none;
+}
+static MP_DEFINE_CONST_FUN_OBJ_2(machine_counter_reset_handler_obj, machine_counter_reset_handler);
 
-// Generate one index callback object per Counter id (bound through machine.Pin.irq).
-#define COUNTER_INDEX_HANDLER_OBJ_DECL(idx, grp, cnt) \
-    static MP_DEFINE_CONST_FUN_OBJ_1(machine_counter_index_handler_obj_##idx, machine_counter_index_handler_##idx);
-MICROPY_PY_MACHINE_TCPWM0_FOR_ALL_COUNTERS(COUNTER_INDEX_HANDLER_OBJ_DECL)
-#undef COUNTER_INDEX_HANDLER_OBJ_DECL
-
-// Generate one index callback object entry per Counter id (bound through machine.Pin.irq).
-#define COUNTER_INDEX_HANDLER_OBJ_ENTRY(idx, grp, cnt) [idx] = MP_OBJ_FROM_PTR(&machine_counter_index_handler_obj_##idx),
-static const mp_obj_t machine_counter_index_handler_obj[MACHINE_COUNTER_NUM_INSTANCES] = {
-    MICROPY_PY_MACHINE_TCPWM0_FOR_ALL_COUNTERS(COUNTER_INDEX_HANDLER_OBJ_ENTRY)
-};
-#undef COUNTER_INDEX_HANDLER_OBJ_ENTRY
-// -------------------------------------------------------------------------- //
-
-// -------------------------------------------------------------------------- //
-// Generate one reset callback per Counter id (bound through machine.Pin.irq).
-#define COUNTER_RESET_HANDLER_DECL(idx, grp, cnt) \
-    static mp_obj_t machine_counter_reset_handler_##idx(mp_obj_t pin_in) { \
-        (void)pin_in; \
-        machine_counter_obj_t *self = counter_obj[idx]; \
-        if (self != NULL && self->reset_pin != NULL) { \
-            machine_counter_on_aux_event(self, false, MACHINE_COUNTER_IRQ_RESET); \
-        } \
-        return mp_const_none; \
-    }
-MICROPY_PY_MACHINE_TCPWM0_FOR_ALL_COUNTERS(COUNTER_RESET_HANDLER_DECL)
-#undef COUNTER_RESET_HANDLER_DECL
-
-// Generate one reset callback object per Counter id (bound through machine.Pin.irq).
-#define COUNTER_RESET_HANDLER_OBJ_DECL(idx, grp, cnt) \
-    static MP_DEFINE_CONST_FUN_OBJ_1(machine_counter_reset_handler_obj_##idx, machine_counter_reset_handler_##idx);
-MICROPY_PY_MACHINE_TCPWM0_FOR_ALL_COUNTERS(COUNTER_RESET_HANDLER_OBJ_DECL)
-#undef COUNTER_RESET_HANDLER_OBJ_DECL
-
-// Generate one reset callback object entry per Counter id (bound through machine.Pin.irq).
-#define COUNTER_RESET_HANDLER_OBJ_ENTRY(idx, grp, cnt) [idx] = MP_OBJ_FROM_PTR(&machine_counter_reset_handler_obj_##idx),
-static const mp_obj_t machine_counter_reset_handler_obj[MACHINE_COUNTER_NUM_INSTANCES] = {
-    MICROPY_PY_MACHINE_TCPWM0_FOR_ALL_COUNTERS(COUNTER_RESET_HANDLER_OBJ_ENTRY)
-};
-#undef COUNTER_RESET_HANDLER_OBJ_ENTRY
-// -------------------------------------------------------------------------- //
-
-// -------------------------------------------------------------------------- //
 // If index and reset share a pin, run both semantics from a single callback.
-#define COUNTER_INDEX_RESET_HANDLER_DECL(idx, grp, cnt) \
-    static mp_obj_t machine_counter_index_reset_handler_##idx(mp_obj_t pin_in) { \
-        (void)pin_in; \
-        machine_counter_obj_t *self = counter_obj[idx]; \
-        if (self != NULL) { \
-            if (self->index_pin != NULL) { \
-                machine_counter_on_aux_event(self, true, MACHINE_COUNTER_IRQ_INDEX); \
-            } \
-            if (self->reset_pin != NULL) { \
-                machine_counter_on_aux_event(self, false, MACHINE_COUNTER_IRQ_RESET); \
-            } \
-        } \
-        return mp_const_none; \
-    }
-MICROPY_PY_MACHINE_TCPWM0_FOR_ALL_COUNTERS(COUNTER_INDEX_RESET_HANDLER_DECL)
-#undef COUNTER_INDEX_RESET_HANDLER_DECL
-
-// Generate one index/reset callback object per Counter id (bound through machine.Pin.irq).
-#define COUNTER_INDEX_RESET_HANDLER_OBJ_DECL(idx, grp, cnt) \
-    static MP_DEFINE_CONST_FUN_OBJ_1(machine_counter_index_reset_handler_obj_##idx, machine_counter_index_reset_handler_##idx);
-MICROPY_PY_MACHINE_TCPWM0_FOR_ALL_COUNTERS(COUNTER_INDEX_RESET_HANDLER_OBJ_DECL)
-#undef COUNTER_INDEX_RESET_HANDLER_OBJ_DECL
-
-// Generate one index/reset callback object entry per Counter id (bound through machine.Pin.irq).
-#define COUNTER_INDEX_RESET_HANDLER_OBJ_ENTRY(idx, grp, cnt) [idx] = MP_OBJ_FROM_PTR(&machine_counter_index_reset_handler_obj_##idx),
-static const mp_obj_t machine_counter_index_reset_handler_obj[MACHINE_COUNTER_NUM_INSTANCES] = {
-    MICROPY_PY_MACHINE_TCPWM0_FOR_ALL_COUNTERS(COUNTER_INDEX_RESET_HANDLER_OBJ_ENTRY)
-};
-#undef COUNTER_INDEX_RESET_HANDLER_OBJ_ENTRY
-
-// -------------------------------------------------------------------------- //
+static mp_obj_t machine_counter_index_reset_handler(mp_obj_t self_in, mp_obj_t pin_in) {
+    machine_counter_index_handler(self_in, pin_in);
+    machine_counter_reset_handler(self_in, pin_in);
+    return mp_const_none;
+}
+static MP_DEFINE_CONST_FUN_OBJ_2(machine_counter_index_reset_handler_obj, machine_counter_index_reset_handler);
 
 // ---------------------------------------------------------------------------
 // Init Internals
 // ---------------------------------------------------------------------------
 
-static mp_obj_t machine_counter_enable_aux_irq(mp_hal_pin_obj_t pin, mp_obj_t handler_obj) {
+// Claims the TCPWM0 counter and the id slot for this object. Safe to call
+// repeatedly, and raises if another object owns the counter.
+static void machine_counter_claim(machine_counter_obj_t *self) {
+    if (self->tcpwm == NULL) {
+        self->tcpwm = tcpwm_obj_alloc(self->id, MP_OBJ_FROM_PTR(self), machine_counter_isr);
+    }
+    MP_STATE_PORT(machine_counter_obj[self->id]) = self;
+}
+
+// Enables a rising edge hard IRQ on pin, calling handler_fun bound to self.
+static mp_obj_t machine_counter_enable_aux_irq(machine_counter_obj_t *self, mp_hal_pin_obj_t pin, mp_obj_t handler_fun) {
     mp_hal_pin_input(pin);
 
     mp_obj_t pos_args[] = {
         MP_OBJ_FROM_PTR(pin),
-        handler_obj,
+        mp_obj_new_bound_meth(handler_fun, MP_OBJ_FROM_PTR(self)),
     };
     mp_obj_t kw_table[] = {
         MP_OBJ_NEW_QSTR(MP_QSTR_trigger), MP_OBJ_NEW_SMALL_INT(CY_GPIO_INTR_RISING),
@@ -500,8 +369,99 @@ static mp_obj_t machine_counter_enable_aux_irq(mp_hal_pin_obj_t pin, mp_obj_t ha
     return machine_pin_irq(2, pos_args, &kw_args);
 }
 
-// Parse init args and configure routing, trigger mux, and TCPWM hardware.
-static void machine_counter_init_helper_impl(machine_counter_obj_t *self,
+// Applies a validated configuration and starts the counter. The previous run
+// must be stopped and the new settings stored in self before calling it.
+static void machine_counter_start(machine_counter_obj_t *self, mp_hal_pin_af_config_t *src_pin_af_config,
+    uint32_t in_trig, mp_hal_pin_obj_t index_pin, mp_hal_pin_obj_t reset_pin, uint32_t period) {
+
+    TCPWM_Type *base = self->tcpwm->tcpwm;
+    uint32_t cnt = self->tcpwm->cnt;
+    tcpwm_clock_init(self->tcpwm, COUNTER_CLK_HZ);
+
+    // Record the pins first, so that machine_counter_stop() releases them on any failure below.
+    mp_hal_periph_pins_af_init(src_pin_af_config, 1);
+    self->src_pin = src_pin_af_config->pin;
+    self->index_pin = index_pin;
+    self->reset_pin = reset_pin;
+
+    // Connect selected pin trigger line to this counter's dedicated trigger input.
+    cy_en_trigmux_status_t mux_rslt = Cy_TrigMux_Connect(in_trig, self->tcpwm->trig_out, false, TRIGGER_TYPE_LEVEL);
+    if (mux_rslt != CY_TRIGMUX_SUCCESS) {
+        mp_raise_msg_varg(&mp_type_ValueError,
+            MP_ERROR_TEXT("Counter route connect failed (0x%lx)"),
+            (unsigned long)mux_rslt);
+    }
+
+    bool index_reset_same_pin = (index_pin != NULL && index_pin == reset_pin);
+    if (index_pin != NULL) {
+        self->index_irq_obj = machine_counter_enable_aux_irq(self, index_pin,
+            index_reset_same_pin
+                ? MP_OBJ_FROM_PTR(&machine_counter_index_reset_handler_obj)
+                : MP_OBJ_FROM_PTR(&machine_counter_index_handler_obj));
+        if (index_reset_same_pin) {
+            self->reset_irq_obj = self->index_irq_obj;
+        }
+    }
+    if (reset_pin != NULL && !index_reset_same_pin) {
+        self->reset_irq_obj = machine_counter_enable_aux_irq(self, reset_pin,
+            MP_OBJ_FROM_PTR(&machine_counter_reset_handler_obj));
+    }
+
+    cy_stc_tcpwm_counter_config_t cfg = {0};
+    cfg.period = period;
+    cfg.clockPrescaler = CY_TCPWM_COUNTER_PRESCALER_DIVBY_1;
+    cfg.runMode = CY_TCPWM_COUNTER_CONTINUOUS;
+    cfg.countDirection = CY_TCPWM_COUNTER_COUNT_UP;
+    cfg.compareOrCapture = CY_TCPWM_COUNTER_MODE_COMPARE;
+    cfg.compare0 = self->match_value;
+    cfg.compare1 = 0;
+    cfg.enableCompareSwap = false;
+    cfg.interruptSources = CY_TCPWM_INT_ON_TC | (self->match_enabled ? CY_TCPWM_INT_ON_CC0 : 0U);
+    cfg.captureInputMode = COUNTER_INPUT_DISABLED & 0x3U;
+    cfg.captureInput = CY_TCPWM_INPUT_0;
+    cfg.reloadInputMode = COUNTER_INPUT_DISABLED & 0x3U;
+    cfg.reloadInput = CY_TCPWM_INPUT_0;
+    cfg.startInputMode = COUNTER_INPUT_DISABLED & 0x3U;
+    cfg.startInput = CY_TCPWM_INPUT_0;
+    cfg.stopInputMode = COUNTER_INPUT_DISABLED & 0x3U;
+    cfg.stopInput = CY_TCPWM_INPUT_0;
+    cfg.countInputMode = (self->edge == COUNTER_EDGE_RISING) ? CY_TCPWM_INPUT_RISINGEDGE : CY_TCPWM_INPUT_FALLINGEDGE;
+    // With TCPWM_TR_ONE_CNT_NR == 1 this selects one-to-one trigger input for this counter.
+    cfg.countInput = CY_TCPWM_INPUT_TRIG_0;
+
+    #if (CY_IP_MXTCPWM_VERSION >= 2U)
+    cfg.capture1InputMode = COUNTER_INPUT_DISABLED & 0x3U;
+    cfg.capture1Input = CY_TCPWM_INPUT_0;
+    cfg.enableCompare1Swap = false;
+    cfg.compare2 = CY_TCPWM_GRP_CNT_CC0_DEFAULT;
+    cfg.compare3 = CY_TCPWM_GRP_CNT_CC0_BUFF_DEFAULT;
+    cfg.trigger0Event = CY_TCPWM_CNT_TRIGGER_ON_DISABLED;
+    cfg.trigger1Event = CY_TCPWM_CNT_TRIGGER_ON_DISABLED;
+    #endif
+
+    cy_en_tcpwm_status_t rslt = Cy_TCPWM_Counter_Init(base, cnt, &cfg);
+    if (rslt != CY_TCPWM_SUCCESS) {
+        mp_raise_msg_varg(&mp_type_ValueError,
+            MP_ERROR_TEXT("Counter(%u) init failed (PDL error 0x%lx)"),
+            (unsigned)self->id, (unsigned long)rslt);
+    }
+
+    Cy_TCPWM_Counter_SetCounter(base, cnt, 0);
+    // Drop interrupts left pending by the previous run.
+    clear_counter_irqs(self, CY_TCPWM_INT_ON_TC | CY_TCPWM_INT_ON_CC0);
+
+    // Register IRQ before enabling so no edge is missed.
+    tcpwm_irq_init(self->tcpwm);
+    machine_counter_apply_interrupt_mask(self);
+
+    self->configured = true;
+    Cy_TCPWM_Counter_Enable(base, cnt);
+    Cy_TCPWM_TriggerReloadOrIndex_Single(base, cnt);
+}
+
+// Validates all the arguments before changing the object, so a failed init()
+// leaves a running counter untouched. Arguments not given take their defaults.
+static void machine_counter_init_helper(machine_counter_obj_t *self,
     size_t n_args, const mp_obj_t *pos_args, mp_map_t *kw_args) {
 
     enum {
@@ -567,7 +527,7 @@ static void machine_counter_init_helper_impl(machine_counter_obj_t *self,
         mp_raise_NotImplementedError(MP_ERROR_TEXT("match_pin not supported"));
     }
 
-    uint32_t max_hw = machine_tcpwm_counter_period_max(self->counter_num);
+    uint32_t max_hw = tcpwm_get_max_period(self->id);
     uint32_t range_max = max_hw;
     int64_t max_value = (int64_t)max_hw;
     if (args[ARG_max].u_obj != mp_const_none) {
@@ -607,242 +567,48 @@ static void machine_counter_init_helper_impl(machine_counter_obj_t *self,
 
     // Resolve source pin object and validate it exposes Counter input AF.
     mp_hal_pin_obj_t src_pin = mp_hal_get_pin_obj(args[ARG_src].u_obj);
-
     mp_hal_pin_af_config_t src_pin_af_config = MP_HAL_PIN_AF_CONF_INIT(src_pin, CY_GPIO_DM_HIGHZ, 0, MACHINE_PIN_AF_SIGNAL_PERI_TR_IO_INPUT);
-
     machine_pin_af_unit_t fn_unit = MACHINE_PIN_AF_UNIT_NONE;
     mp_hal_periph_pins_af_resolve_fn_unit(&src_pin_af_config, 1, MACHINE_PIN_AF_FN_PERI_TR_IO, &fn_unit);
+    uint32_t in_trig = peri0_tr_io_input[fn_unit];
 
-    en_peri0_trig_input_debugreducation1_t in_trig = peri0_tr_io_input[fn_unit];
+    // Claim again, in case init() is called after deinit().
+    machine_counter_claim(self);
 
-    // Ensure the peripheral clock divider is configured and bound to this counter PCLK.
-    machine_counter_configure_clock(self);
-
-    // Tear down any previous run before programming new pin routing.
-    machine_counter_stop_hw(self);
-    machine_counter_stop_irq(self);
-    machine_counter_disable_aux_irqs(self);
-    machine_counter_restore_src_pin(self);
-
-    mp_hal_periph_pins_af_init(&src_pin_af_config, 1);
-
-    // Record the source pin now so rollback can restore it on any failure below.
-    self->src_pin = src_pin;
-    self->index_pin = index_pin;
-    self->reset_pin = reset_pin;
-
-    // Connect selected pin trigger line to this counter's dedicated trigger input.
-    uint32_t out_trig = counter_out_trig[self->id];
-    cy_en_trigmux_status_t mux_rslt = Cy_TrigMux_Connect(in_trig, out_trig, false, TRIGGER_TYPE_LEVEL);
-    if (mux_rslt != CY_TRIGMUX_SUCCESS) {
-        // Roll back pin mux state if trigger connect fails.
-        machine_counter_restore_src_pin(self);
-        machine_counter_disable_aux_irqs(self);
-        mp_raise_msg_varg(&mp_type_ValueError,
-            MP_ERROR_TEXT("Counter route connect failed (0x%lx)"),
-            (unsigned long)mux_rslt);
-    }
-
-    bool index_reset_same_pin = (self->index_pin != NULL
-        && self->reset_pin != NULL
-        && self->index_pin == self->reset_pin);
-
-    if (self->index_pin != NULL) {
-        self->index_irq_obj = machine_counter_enable_aux_irq(
-            self->index_pin,
-            index_reset_same_pin
-                ? machine_counter_index_reset_handler_obj[self->id]
-                : machine_counter_index_handler_obj[self->id]);
-        if (index_reset_same_pin) {
-            self->reset_irq_obj = self->index_irq_obj;
-        }
-    }
-
-    if (self->reset_pin != NULL && !index_reset_same_pin) {
-        self->reset_irq_obj = machine_counter_enable_aux_irq(
-            self->reset_pin,
-            machine_counter_reset_handler_obj[self->id]);
-    }
-
-    cy_stc_tcpwm_counter_config_t cfg = {0};
-    cfg.period = period;
-    cfg.clockPrescaler = CY_TCPWM_COUNTER_PRESCALER_DIVBY_1;
-    cfg.runMode = CY_TCPWM_COUNTER_CONTINUOUS;
-    cfg.countDirection = CY_TCPWM_COUNTER_COUNT_UP;
-    cfg.compareOrCapture = CY_TCPWM_COUNTER_MODE_COMPARE;
-    cfg.compare0 = match_value;
-    cfg.compare1 = 0;
-    cfg.enableCompareSwap = false;
-    cfg.interruptSources = CY_TCPWM_INT_ON_TC | (match_enabled ? CY_TCPWM_INT_ON_CC0 : 0U);
-    cfg.captureInputMode = COUNTER_INPUT_DISABLED & 0x3U;
-    cfg.captureInput = CY_TCPWM_INPUT_0;
-    cfg.reloadInputMode = COUNTER_INPUT_DISABLED & 0x3U;
-    cfg.reloadInput = CY_TCPWM_INPUT_0;
-    cfg.startInputMode = COUNTER_INPUT_DISABLED & 0x3U;
-    cfg.startInput = CY_TCPWM_INPUT_0;
-    cfg.stopInputMode = COUNTER_INPUT_DISABLED & 0x3U;
-    cfg.stopInput = CY_TCPWM_INPUT_0;
-    cfg.countInputMode = (edge == COUNTER_EDGE_RISING) ? CY_TCPWM_INPUT_RISINGEDGE : CY_TCPWM_INPUT_FALLINGEDGE;
-    // With TCPWM_TR_ONE_CNT_NR == 1 this selects one-to-one trigger input for this counter.
-    cfg.countInput = CY_TCPWM_INPUT_TRIG_0;
-
-    #if (CY_IP_MXTCPWM_VERSION >= 2U)
-    cfg.capture1InputMode = COUNTER_INPUT_DISABLED & 0x3U;
-    cfg.capture1Input = CY_TCPWM_INPUT_0;
-    cfg.enableCompare1Swap = false;
-    cfg.compare2 = CY_TCPWM_GRP_CNT_CC0_DEFAULT;
-    cfg.compare3 = CY_TCPWM_GRP_CNT_CC0_BUFF_DEFAULT;
-    cfg.trigger0Event = CY_TCPWM_CNT_TRIGGER_ON_DISABLED;
-    cfg.trigger1Event = CY_TCPWM_CNT_TRIGGER_ON_DISABLED;
-    #endif
-
-    cy_en_tcpwm_status_t rslt = Cy_TCPWM_Counter_Init(TCPWM0, self->counter_num, &cfg);
-    if (rslt != CY_TCPWM_SUCCESS) {
-        machine_counter_restore_src_pin(self);
-        mp_raise_msg_varg(&mp_type_ValueError,
-            MP_ERROR_TEXT("Counter(%u) init failed (PDL error 0x%lx)"),
-            (unsigned)self->id, (unsigned long)rslt);
-    }
-
-    Cy_TCPWM_Counter_SetCounter(TCPWM0, self->counter_num, 0);
-    clear_counter_irqs(self, CY_TCPWM_INT_ON_TC | CY_TCPWM_INT_ON_CC0);
-
-    self->irq_cfg.priority = SYS_INT_IRQ_LOWEST_PRIORITY;
-    self->irq_cfg.handler = machine_counter_irq_handlers[self->id];
-    sys_int_init(&self->irq_cfg);
-    self->irq_active = true;
-
-    Cy_TCPWM_Counter_Enable(TCPWM0, self->counter_num);
-    Cy_TCPWM_TriggerReloadOrIndex_Single(TCPWM0, self->counter_num);
-
-    self->edge = edge;
-    self->direction = direction;
-    self->range_min = range_min;
-    self->range_max = range_max;
-    self->range_min_negative = (min_value < 0);
-    self->range_max_negative = (max_value < 0);
-    self->match_enabled = match_enabled;
-    self->match_value = match_value;
-    self->cycles_u16 = 0;
-    self->offset = min;
-    machine_counter_apply_interrupt_mask(self);
-    self->configured = true;
-}
-
-// Wrapper that enforces identical rollback semantics for constructor and init().
-static void machine_counter_init_helper(machine_counter_obj_t *self,
-    size_t n_args, const mp_obj_t *pos_args, mp_map_t *kw_args) {
-
-    nlr_buf_t nl;
-    if (nlr_push(&nl) == 0) {
-        machine_counter_init_helper_impl(self, n_args, pos_args, kw_args);
+    nlr_buf_t nlr;
+    if (nlr_push(&nlr) == 0) {
+        // Stop the previous run before the new settings are visible to the ISR.
+        machine_counter_stop(self);
+        self->edge = edge;
+        self->direction = direction;
+        self->range_min = range_min;
+        self->range_max = range_max;
+        self->range_min_negative = (min_value < 0);
+        self->range_max_negative = (max_value < 0);
+        self->match_enabled = match_enabled;
+        self->match_value = match_value;
+        self->cycles_u16 = 0;
+        self->offset = min;
+        machine_counter_start(self, &src_pin_af_config, in_trig, index_pin, reset_pin, period);
         nlr_pop();
     } else {
-        machine_counter_deinit(MP_OBJ_FROM_PTR(self));
-        nlr_jump(nl.ret_val);
+        // Keep the counter claimed, so that init() can be retried.
+        machine_counter_stop(self);
+        nlr_jump(nlr.ret_val);
     }
 }
-
-// ---------------------------------------------------------------------------
-// ---------------------------------------------------------------------------
-// Public Lifecycle API
-// ---------------------------------------------------------------------------
-// ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
-// Constructor: Counter(id, ...)
-// ---------------------------------------------------------------------------
-// Create a Counter object, reserve hardware, and run optional init.
-static mp_obj_t machine_counter_make_new(const mp_obj_type_t *type,
-    size_t n_args, size_t n_kw, const mp_obj_t *args) {
-
-    mp_arg_check_num(n_args, n_kw, 1, MP_OBJ_FUN_ARGS_MAX, true);
-
-    mp_int_t id = mp_obj_get_int(args[0]);
-    if (id < 0 || id >= MACHINE_COUNTER_NUM_INSTANCES) {
-        mp_raise_msg_varg(&mp_type_ValueError,
-            MP_ERROR_TEXT("Counter id must be in range 0-%d"),
-            MACHINE_COUNTER_NUM_INSTANCES - 1);
-    }
-
-    if (counter_obj[id] != NULL) {
-        mp_raise_msg_varg(&mp_type_ValueError,
-            MP_ERROR_TEXT("Counter(%u) already created."), (unsigned)id);
-    }
-
-    machine_counter_obj_t *self = mp_obj_malloc(machine_counter_obj_t, &machine_counter_type);
-    counter_obj[id] = self;
-
-    self->id = (uint8_t)id;
-    self->counter_num = counter_hw[id];
-    self->pclk_dst = machine_tcpwm_counter_pclk(self->counter_num);
-    self->pclk_div = NULL;
-    self->src_pin = NULL;
-    self->index_pin = NULL;
-    self->reset_pin = NULL;
-    self->match_value = 0;
-    self->match_enabled = false;
-    self->edge = COUNTER_EDGE_RISING;
-    self->direction = COUNTER_DIR_UP;
-    self->range_min = 0;
-    self->range_max = machine_tcpwm_counter_period_max(self->counter_num);
-    self->range_min_negative = false;
-    self->range_max_negative = false;
-    self->cycles_u16 = 0;
-    self->offset = 0;
-    self->index_irq_obj = MP_OBJ_NULL;
-    self->reset_irq_obj = MP_OBJ_NULL;
-    self->mp_irq_obj = NULL;
-    self->mp_irq_flags = 0;
-    self->mp_irq_trigger = 0;
-    self->irq_cfg.irq_num = counter_irq[id];
-    self->irq_active = false;
-    self->configured = false;
-
-    nlr_buf_t nl;
-    if (nlr_push(&nl) == 0) {
-        machine_tcpwm_counter_alloc(self->counter_num, MP_OBJ_FROM_PTR(self));
-        nlr_pop();
-    } else {
-        counter_obj[id] = NULL;
-        nlr_jump(nl.ret_val);
-    }
-
-    mp_map_t kw_map;
-    mp_map_init_fixed_table(&kw_map, n_kw, args + n_args);
-    machine_counter_init_helper(self, n_args - 1, args + 1, &kw_map);
-
-    return MP_OBJ_FROM_PTR(self);
-}
-
-// ---------------------------------------------------------------------------
-// counter.init(src, *, edge=, direction=)
-// ---------------------------------------------------------------------------
-
-// Python binding for Counter.init(...).
-static mp_obj_t machine_counter_init(size_t n_args, const mp_obj_t *args, mp_map_t *kw_args) {
-    machine_counter_init_helper(MP_OBJ_TO_PTR(args[0]), n_args - 1, args + 1, kw_args);
-    return mp_const_none;
-}
-static MP_DEFINE_CONST_FUN_OBJ_KW(machine_counter_init_obj, 1, machine_counter_init);
 
 // ---------------------------------------------------------------------------
 // counter.deinit()
 // ---------------------------------------------------------------------------
 
-// Python binding for Counter.deinit().
 static mp_obj_t machine_counter_deinit(mp_obj_t self_in) {
     machine_counter_obj_t *self = MP_OBJ_TO_PTR(self_in);
-
-    // Only touch the TCPWM0 block if this counter actually configured it.
-    if (self->pclk_div != NULL) {
-        machine_counter_stop_hw(self);
+    machine_counter_stop(self);
+    if (self->tcpwm != NULL) {
+        tcpwm_obj_free(self->tcpwm);
+        self->tcpwm = NULL;
     }
-    machine_counter_stop_irq(self);
-    machine_counter_disable_aux_irqs(self);
-    machine_counter_restore_src_pin(self);
-
-    self->configured = false;
     self->cycles_u16 = 0;
     self->offset = 0;
     self->match_enabled = false;
@@ -852,27 +618,98 @@ static mp_obj_t machine_counter_deinit(mp_obj_t self_in) {
     if (self->mp_irq_obj != NULL) {
         self->mp_irq_obj->handler = mp_const_none;
     }
-
-    if (self->pclk_div != NULL) {
-        pclk_div_deinit(self->pclk_div);
-        self->pclk_div = NULL;
-        // Release the shared TCPWM0 slave
-        machine_tcpwm_slave_deinit();
+    // A stale object must not release a newer Counter created for the same id.
+    if (MP_STATE_PORT(machine_counter_obj[self->id]) == self) {
+        MP_STATE_PORT(machine_counter_obj[self->id]) = NULL;
     }
-
-    machine_tcpwm_counter_free(self->counter_num, MP_OBJ_FROM_PTR(self));
-    if (counter_obj[self->id] == self) {
-        counter_obj[self->id] = NULL;
-    }
-
     return mp_const_none;
 }
 static MP_DEFINE_CONST_FUN_OBJ_1(machine_counter_deinit_obj, machine_counter_deinit);
 
-// Module-level lifecycle called from machine_deinit().
+// ---------------------------------------------------------------------------
+// machine.Counter(id [, src, edge=, direction=, ...])
+// ---------------------------------------------------------------------------
+
+// The constructor sets the identity, everything else is delegated to init.
+// Constructing an id already in use returns that same object.
+static mp_obj_t machine_counter_make_new(const mp_obj_type_t *type,
+    size_t n_args, size_t n_kw, const mp_obj_t *args) {
+
+    mp_arg_check_num(n_args, n_kw, 1, MP_OBJ_FUN_ARGS_MAX, true);
+
+    if (!mp_obj_is_int(args[0])) {
+        mp_raise_TypeError(MP_ERROR_TEXT("Counter id must be an integer"));
+    }
+    mp_int_t id = mp_obj_get_int(args[0]);
+    if (id < 0 || id >= TCPWM_NUM_ENTRIES) {
+        mp_raise_msg_varg(&mp_type_ValueError,
+            MP_ERROR_TEXT("Counter id must be in range 0-%d"), TCPWM_NUM_ENTRIES - 1);
+    }
+
+    machine_counter_obj_t *self = MP_STATE_PORT(machine_counter_obj[id]);
+    bool is_new_obj = (self == NULL);
+    if (is_new_obj) {
+        self = mp_obj_malloc(machine_counter_obj_t, &machine_counter_type);
+        self->id = (uint8_t)id;
+        self->tcpwm = NULL;
+        self->src_pin = NULL;
+        self->index_pin = NULL;
+        self->reset_pin = NULL;
+        self->match_value = 0;
+        self->match_enabled = false;
+        self->edge = COUNTER_EDGE_RISING;
+        self->direction = COUNTER_DIR_UP;
+        self->range_min = 0;
+        self->range_max = tcpwm_get_max_period(id);
+        self->range_min_negative = false;
+        self->range_max_negative = false;
+        self->cycles_u16 = 0;
+        self->offset = 0;
+        self->index_irq_obj = MP_OBJ_NULL;
+        self->reset_irq_obj = MP_OBJ_NULL;
+        self->mp_irq_obj = NULL;
+        self->mp_irq_flags = 0;
+        self->mp_irq_trigger = 0;
+        self->configured = false;
+    }
+
+    nlr_buf_t nlr;
+    if (nlr_push(&nlr) == 0) {
+        machine_counter_claim(self);
+        if (n_args > 1 || n_kw > 0) {
+            mp_map_t kw_map;
+            mp_map_init_fixed_table(&kw_map, n_kw, args + n_args);
+            machine_counter_init_helper(self, n_args - 1, args + 1, &kw_map);
+        }
+        nlr_pop();
+    } else {
+        // Only release an object created here. A live object is kept, as on a failed init().
+        if (is_new_obj) {
+            machine_counter_deinit(MP_OBJ_FROM_PTR(self));
+        }
+        nlr_jump(nlr.ret_val);
+    }
+
+    return MP_OBJ_FROM_PTR(self);
+}
+
+// ---------------------------------------------------------------------------
+// counter.init(src, *, edge=, direction=, ...)
+// ---------------------------------------------------------------------------
+
+static mp_obj_t machine_counter_init(size_t n_args, const mp_obj_t *args, mp_map_t *kw_args) {
+    machine_counter_init_helper(MP_OBJ_TO_PTR(args[0]), n_args - 1, args + 1, kw_args);
+    return mp_const_none;
+}
+static MP_DEFINE_CONST_FUN_OBJ_KW(machine_counter_init_obj, 1, machine_counter_init);
+
+// ---------------------------------------------------------------------------
+// Module-level lifecycle called from machine_deinit()
+// ---------------------------------------------------------------------------
+
 void machine_counter_deinit_all(void) {
-    for (uint8_t i = 0; i < MACHINE_COUNTER_NUM_INSTANCES; i++) {
-        machine_counter_obj_t *self = counter_obj[i];
+    for (uint8_t i = 0; i < TCPWM_NUM_ENTRIES; i++) {
+        machine_counter_obj_t *self = MP_STATE_PORT(machine_counter_obj[i]);
         if (self != NULL) {
             machine_counter_deinit(MP_OBJ_FROM_PTR(self));
         }
@@ -902,11 +739,11 @@ static mp_obj_t machine_counter_value(size_t n_args, const mp_obj_t *args) {
     // If a value is provided, freeze counting during read/reset
     if (n_args == 2) {
         // Freeze counting during read/reset so no new edges arrive in this window.
-        Cy_TCPWM_Counter_Disable(TCPWM0, self->counter_num);
+        Cy_TCPWM_Counter_Disable(self->tcpwm->tcpwm, self->tcpwm->cnt);
     }
 
     mp_uint_t irq_state = MICROPY_BEGIN_ATOMIC_SECTION();
-    uint32_t raw = Cy_TCPWM_Counter_GetCounter(TCPWM0, self->counter_num);
+    uint32_t raw = Cy_TCPWM_Counter_GetCounter(self->tcpwm->tcpwm, self->tcpwm->cnt);
     int16_t cycles = machine_counter_cycles_get(self);
     MICROPY_END_ATOMIC_SECTION(irq_state);
 
@@ -922,10 +759,10 @@ static mp_obj_t machine_counter_value(size_t n_args, const mp_obj_t *args) {
     if (n_args == 2) {
         self->offset = mp_obj_get_int(args[1]);
         self->cycles_u16 = 0;
-        Cy_TCPWM_Counter_SetCounter(TCPWM0, self->counter_num, 0);
+        Cy_TCPWM_Counter_SetCounter(self->tcpwm->tcpwm, self->tcpwm->cnt, 0);
         clear_counter_irqs(self, CY_TCPWM_INT_ON_TC | CY_TCPWM_INT_ON_CC0);
-        Cy_TCPWM_Counter_Enable(TCPWM0, self->counter_num);
-        Cy_TCPWM_TriggerReloadOrIndex_Single(TCPWM0, self->counter_num);
+        Cy_TCPWM_Counter_Enable(self->tcpwm->tcpwm, self->tcpwm->cnt);
+        Cy_TCPWM_TriggerReloadOrIndex_Single(self->tcpwm->tcpwm, self->tcpwm->cnt);
     }
 
     return mp_obj_new_int_from_ll(result);
@@ -1020,16 +857,15 @@ static MP_DEFINE_CONST_FUN_OBJ_KW(machine_counter_irq_obj, 1, machine_counter_ir
 // Print user-facing representation as Counter(<id>).
 static void machine_counter_print(const mp_print_t *print, mp_obj_t self_in, mp_print_kind_t kind) {
     machine_counter_obj_t *self = MP_OBJ_TO_PTR(self_in);
-    const char *edge_str = (self->edge == COUNTER_EDGE_FALLING) ? "FALLING" : "RISING";
-    const char *dir_str = (self->direction == COUNTER_DIR_DOWN) ? "DOWN" : "UP";
-
-    if (self->src_pin == NULL) {
-        mp_printf(print, "Counter(id=%u, src=None, edge=Counter.%s, direction=Counter.%s)",
-            (unsigned)self->id, edge_str, dir_str);
-    } else {
-        mp_printf(print, "Counter(id=%u, src=%q, edge=Counter.%s, direction=Counter.%s)",
-            (unsigned)self->id, self->src_pin->name, edge_str, dir_str);
+    // Printed from the stored config: the counter registers may not be clocked.
+    if (!self->configured) {
+        mp_printf(print, "Counter(id=%u)", (unsigned)self->id);
+        return;
     }
+    mp_printf(print, "Counter(id=%u, src=%q, edge=Counter.%s, direction=Counter.%s)",
+        (unsigned)self->id, self->src_pin->name,
+        (self->edge == COUNTER_EDGE_FALLING) ? "FALLING" : "RISING",
+        (self->direction == COUNTER_DIR_DOWN) ? "DOWN" : "UP");
 }
 
 static const mp_rom_map_elem_t machine_counter_locals_dict_table[] = {
