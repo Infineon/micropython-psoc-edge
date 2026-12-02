@@ -46,6 +46,7 @@ typedef struct _tcpwm_obj_t {
     TCPWM_Type *tcpwm;
     en_clk_dst_t clk;
     uint32_t period_max;                    // given by the counter width of its group
+    uint32_t trig_out;                      // trigger mux line into the counter's one-to-one trigger input
     pclk_div_obj_t *pclk_div;
     sys_int_cfg_t irq;
     mp_obj_t owner;
@@ -68,9 +69,8 @@ void tcpwm_clock_deinit(tcpwm_obj_t *obj);
 void tcpwm_irq_init(tcpwm_obj_t *obj);
 void tcpwm_irq_deinit(tcpwm_obj_t *obj);
 
-// Legacy API by counter number, used by Counter and PWM until they move to
-// tcpwm_obj_t. It shares the same ownership state as tcpwm_obj_alloc().
-void machine_tcpwm_counter_alloc(uint32_t counter_num, mp_obj_t owner);
+// Legacy API by counter number, used by PWM until it moves to tcpwm_obj_t.
+// It shares the same ownership state as tcpwm_obj_alloc().
 bool machine_tcpwm_counter_try_alloc(uint32_t counter_num, mp_obj_t owner);
 void machine_tcpwm_counter_free(uint32_t counter_num, mp_obj_t owner);
 en_clk_dst_t machine_tcpwm_counter_pclk(uint32_t counter_num);
