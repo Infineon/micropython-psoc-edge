@@ -65,6 +65,7 @@ MICROPY_PY_MACHINE_TCPWM0_FOR_ALL_COUNTERS(DEFINE_TCPWM_IRQ_HANDLER)
         .tcpwm = TCPWM0, \
         .clk = PCLK_TCPWM0_CLOCK_COUNTER_EN##_cnt, \
         .period_max = TCPWM_GRP_PERIOD_MAX(_grp), \
+        .trig_out = PERI_0_TRIG_OUT_MUX_3_TCPWM0_ONE_CNT_TR_IN##_cnt, \
         .pclk_div = NULL, \
         .irq = { \
             .irq_num = tcpwm_0_interrupts_##_cnt##_IRQn, \
@@ -106,11 +107,6 @@ static void tcpwm_irq_handler(uint8_t id) {
     }
 }
 
-static MP_NORETURN void tcpwm_raise_in_use(uint16_t cnt) {
-    mp_raise_msg_varg(&mp_type_ValueError,
-        MP_ERROR_TEXT("TCPWM0 counter %u is already in use by another Timer, Counter or PWM instance"), (unsigned)cnt);
-}
-
 uint32_t tcpwm_get_max_period(uint8_t id) {
     return tcpwm_obj[id].period_max;
 }
@@ -118,7 +114,8 @@ uint32_t tcpwm_get_max_period(uint8_t id) {
 tcpwm_obj_t *tcpwm_obj_alloc(uint8_t id, mp_obj_t owner, tcpwm_owner_irq_handler_t handler) {
     tcpwm_obj_t *obj = &tcpwm_obj[id];
     if (obj->owner != MP_OBJ_NULL) {
-        tcpwm_raise_in_use(obj->cnt);
+        mp_raise_msg_varg(&mp_type_ValueError,
+            MP_ERROR_TEXT("TCPWM0 counter %u is already in use by another Timer, Counter or PWM instance"), (unsigned)obj->cnt);
     }
     tcpwm_slave_init(obj->clk);
     obj->owner = owner;
@@ -180,7 +177,7 @@ void tcpwm_irq_deinit(tcpwm_obj_t *obj) {
 }
 
 /******************************************************************************/
-// Legacy API by counter number, for Counter and PWM.
+// Legacy API by counter number, for PWM.
 
 // Map a TCPWM0 counter number to its id. Returns -1 if the counter is not available.
 #define TCPWM_COUNTER_INDEX_CASE(_idx, _grp, _cnt) case _cnt: \
@@ -222,13 +219,6 @@ bool machine_tcpwm_counter_try_alloc(uint32_t counter_num, mp_obj_t owner) {
     obj->owner = owner;
     obj->owner_handler = NULL;
     return true;
-}
-
-void machine_tcpwm_counter_alloc(uint32_t counter_num, mp_obj_t owner) {
-    tcpwm_obj_t *obj = tcpwm_obj_from_counter(counter_num);
-    if (!machine_tcpwm_counter_try_alloc(counter_num, owner)) {
-        tcpwm_raise_in_use(obj->cnt);
-    }
 }
 
 void machine_tcpwm_counter_free(uint32_t counter_num, mp_obj_t owner) {
