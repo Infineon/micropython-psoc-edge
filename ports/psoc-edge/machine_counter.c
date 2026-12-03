@@ -565,11 +565,13 @@ static void machine_counter_init_helper(machine_counter_obj_t *self,
         match_value = (uint32_t)(match_value_num - min_value);
     }
 
-    // Resolve source pin object and validate it exposes Counter input AF.
-    mp_hal_pin_obj_t src_pin = mp_hal_get_pin_obj(args[ARG_src].u_obj);
-    mp_hal_pin_af_config_t src_pin_af_config = MP_HAL_PIN_AF_CONF_INIT(src_pin, CY_GPIO_DM_HIGHZ, 0, MACHINE_PIN_AF_SIGNAL_PERI_TR_IO_INPUT);
-    machine_pin_af_unit_t fn_unit = MACHINE_PIN_AF_UNIT_NONE;
-    mp_hal_periph_pins_af_resolve_fn_unit(&src_pin_af_config, 1, MACHINE_PIN_AF_FN_PERI_TR_IO, &fn_unit);
+    // Resolve the src pin and its PERI trigger line. The line is given by the pin, not by the Counter id.
+    if (args[ARG_src].u_obj == mp_const_none) {
+        mp_raise_ValueError(MP_ERROR_TEXT("src pin must be specified"));
+    }
+    mp_hal_pin_af_config_t src_pin_af_config = MP_HAL_PIN_AF_CONF_INIT_GPIO_SIGNAL(CY_GPIO_DM_HIGHZ, 0, MACHINE_PIN_AF_SIGNAL_PERI_TR_IO_INPUT);
+    machine_pin_af_unit_t fn_unit = mp_hal_periph_pins_af_resolve(&src_pin_af_config, 1,
+        MACHINE_PIN_AF_FN_PERI_TR_IO, MACHINE_PIN_AF_UNIT_NONE, &args[ARG_src].u_obj);
     uint32_t in_trig = peri0_tr_io_input[fn_unit];
 
     // Claim again, in case init() is called after deinit().
