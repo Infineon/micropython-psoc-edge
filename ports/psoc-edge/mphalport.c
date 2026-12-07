@@ -97,6 +97,18 @@ mp_hal_pin_af_obj_t mp_hal_pin_af_find(mp_hal_pin_obj_t pin, machine_pin_af_sign
     mp_raise_msg_varg(&mp_type_ValueError, MP_ERROR_TEXT("Pin '%q' does not support '%s'."), pin->name, machine_pin_af_signal_str[af_signal]);
 }
 
+// A pin can provide the same signal for more than one unit. Returns the AF
+// of the signal for the given unit, or NULL if the pin has none.
+static mp_hal_pin_af_obj_t mp_hal_pin_af_find_unit(mp_hal_pin_obj_t pin, machine_pin_af_signal_t af_signal, machine_pin_af_unit_t unit) {
+    for (uint8_t i = 0; i < pin->af_num; i++) {
+        const machine_pin_af_obj_t *af = &pin->af[i];
+        if (af->signal == af_signal && af->unit == unit) {
+            return af;
+        }
+    }
+    return NULL;
+}
+
 machine_pin_af_unit_t mp_hal_periph_pins_af_get_af_unit(const mp_hal_pin_af_config_t *periph_pins_config, uint8_t num_pins, machine_pin_af_fn_t fn) {
     bool found_first_valid_pin = false;
     machine_pin_af_periph_t periph_ptr = NULL;
@@ -127,8 +139,8 @@ machine_pin_af_unit_t mp_hal_periph_pins_af_get_af_unit(const mp_hal_pin_af_conf
 }
 
 void mp_hal_periph_pins_af_resolve_fn_unit(const mp_hal_pin_af_config_t *periph_pins_config, uint8_t pin_num, machine_pin_af_fn_t fn, machine_pin_af_unit_t *fn_unit) {
-    uint8_t resolved_fn_unit;
-    uint8_t suggested_fn_unit = *fn_unit;
+    machine_pin_af_unit_t resolved_fn_unit;
+    machine_pin_af_unit_t suggested_fn_unit = *fn_unit;
 
     /**
      * Resolve the AF unit for the provided pins.
@@ -142,7 +154,7 @@ void mp_hal_periph_pins_af_resolve_fn_unit(const mp_hal_pin_af_config_t *periph_
     if (pin_af_unit == MACHINE_PIN_AF_UNIT_NONE) {
         /* The suggested AF unit candidate is chosen if defined. */
         if (suggested_fn_unit != MACHINE_PIN_AF_UNIT_NONE) {
-            resolved_fn_unit = (uint8_t)suggested_fn_unit;
+            resolved_fn_unit = suggested_fn_unit;
         } else {
             mp_raise_ValueError(MP_ERROR_TEXT("no id or pins have been provided. At least one of them must be specified."));
         }
@@ -152,7 +164,7 @@ void mp_hal_periph_pins_af_resolve_fn_unit(const mp_hal_pin_af_config_t *periph_
         if (suggested_fn_unit != MACHINE_PIN_AF_UNIT_NONE) {
             if (suggested_fn_unit == pin_af_unit) {
                 /* The suggested AF unit matches the AF unit discovered from the passed pins */
-                resolved_fn_unit = (uint8_t)suggested_fn_unit;
+                resolved_fn_unit = suggested_fn_unit;
             } else {
                 mp_raise_ValueError(MP_ERROR_TEXT("the id does not match the discovered id from the provided pins."));
             }
@@ -172,7 +184,7 @@ void mp_hal_periph_pins_af_resolve_pin_af(mp_hal_pin_af_config_t *periph_pins_co
             if (periph_pins_config[i].pin == NULL) {
                 mp_raise_msg_varg(&mp_type_ValueError, MP_ERROR_TEXT("no signal '%s' available for id %d."), machine_pin_af_signal_str[periph_pins_config[i].signal], fn_unit);
             }
-            periph_pins_config[i].af = mp_hal_pin_af_find(periph_pins_config[i].pin, periph_pins_config[i].signal);
+            periph_pins_config[i].af = mp_hal_pin_af_find_unit(periph_pins_config[i].pin, periph_pins_config[i].signal, fn_unit);
         } else {
             /**
              * It should not enter here. As this function should
@@ -199,6 +211,13 @@ machine_pin_af_unit_t mp_hal_periph_pins_af_resolve(mp_hal_pin_af_config_t *peri
         if (pins[i] != mp_const_none) {
             mp_hal_pin_obj_t pin = mp_hal_get_pin_obj(pins[i]);
             MP_HAL_PIN_AF_CONF_SET_PIN_AF(periph_pins_config[i], pin);
+            // Prefer the AF of the requested unit, for pins with the signal in several units.
+            if (fn_unit != MACHINE_PIN_AF_UNIT_NONE) {
+                mp_hal_pin_af_obj_t af = mp_hal_pin_af_find_unit(pin, periph_pins_config[i].signal, fn_unit);
+                if (af != NULL) {
+                    periph_pins_config[i].af = af;
+                }
+            }
         }
     }
 
