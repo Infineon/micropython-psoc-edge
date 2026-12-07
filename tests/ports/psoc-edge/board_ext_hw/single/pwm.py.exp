@@ -16,7 +16,6 @@ PWM frequency must be greater than 0
 PWM duty in ns is larger than the period 20000000 ns
 PWM duty should be specified only in one format
 PWM frequency must be greater than 0
-PWM duty should be specified in either ns or u16
 Pin(P0_0) doesn't exist
 freq_get after init (duty_u16): 1000
 freq_get after init (duty_ns): 500
@@ -48,3 +47,19 @@ Exp dc(%) matches calc dc(%)!
  dc: 25
 duty_ns_get after duty_ns_set: 2500000
 PWM duty in ns is larger than the period 10000000 ns
+pin_only: PWM(id=1, pin=P16_1) 0 True
+freq_only: PWM(id=1, pin=P16_1)
+started: PWM(id=1, pin=P16_1, freq=100, duty=25.00%)
+Expected freq matches calc freq! 
+ freq: 100
+Exp dc(%) matches calc dc(%)! 
+ dc: 25
+init_keeps_duty: 16383
+failed_init: PWM frequency must be greater than 0
+failed_init_keeps: PWM(id=1, pin=P16_1, freq=50, duty=25.00%)
+id_pin_mismatch: the id does not match the discovered id from the provided pins.
+id_and_pin: PWM(id=9, pin=P16_1, freq=100, duty=50.00%)
+Expected freq matches calc freq! 
+ freq: 100
+Exp dc(%) matches calc dc(%)! 
+ dc: 50
