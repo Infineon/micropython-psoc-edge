@@ -4,6 +4,7 @@ Setup: Connect pwm_pin to pin_in
 """
 
 from machine import PWM, Pin
+import gc
 import os
 import time
 
@@ -153,11 +154,6 @@ try:
 except Exception as e:
     print(e)
 
-# No duty specified
-try:
-    pwm = PWM(pwm_pin, freq=100)
-except Exception as e:
-    print(e)
 
 # Non-PWM-capable pin
 try:
@@ -295,3 +291,43 @@ try:
 except Exception as e:
     print(e)
 pwm.deinit()
+
+#### id/pin and init() lifecycle ####
+
+
+def test_pwm_lifecycle():
+    # The pin alone claims a counter (P16_1: counter 1 -> id 1), output starts with freq and duty.
+    p = PWM(pwm_pin)
+    print("pin_only:", p, p.freq(), PWM(1) is p)
+    p.freq(100)
+    print("freq_only:", p)
+    p.duty_u16(16383)
+    print("started:", p)
+    calc_dc, calc_freq = measure_signal()
+    validate_signal(exp_freq=100, calc_freq=calc_freq, exp_dc=25, calc_dc=calc_dc)
+    # init() keeps values not given, and a failed init() keeps the output.
+    p.init(freq=50)
+    print("init_keeps_duty:", p.duty_u16())
+    try:
+        p.init(freq=0)
+    except ValueError as e:
+        print("failed_init:", e)
+    print("failed_init_keeps:", p)
+    p.deinit()
+    # The id and the pin must match: id 9 is counter 257, which is on P16_1.
+    try:
+        PWM(2, pin=pwm_pin)
+    except ValueError as e:
+        print("id_pin_mismatch:", e)
+    p = PWM(9, pin=pwm_pin, freq=100, duty_u16=32767)
+    print("id_and_pin:", p)
+    p.deinit()
+    # A running PWM without a Python reference survives garbage collection.
+    PWM(pwm_pin, freq=100, duty_u16=32767)
+    gc.collect()
+    calc_dc, calc_freq = measure_signal()
+    validate_signal(exp_freq=100, calc_freq=calc_freq, exp_dc=50, calc_dc=calc_dc)
+    PWM(pwm_pin).deinit()
+
+
+test_pwm_lifecycle()
