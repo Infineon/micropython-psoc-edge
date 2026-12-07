@@ -7,12 +7,10 @@ def timer_noop_cb(timer):
 
 print("*****TCPWM Ownership/Conflict Tests*****")
 
-# A new PWM wants to use a TCPWM instance used by another PWM on the same pin.
+# Constructing a PWM for a pin or id in use returns the live object.
 pwm_owner = PWM("P16_1", freq=1, duty_u16=32767)
 try:
-    pwm_conflict = PWM("P16_1", freq=1, duty_u16=32767)
-except Exception as e:
-    print("pwm_vs_pwm_same_pin_conflict:", e)
+    print("pwm_same_pin_same_obj:", PWM("P16_1") is pwm_owner, PWM(1) is pwm_owner)
 finally:
     pwm_owner.deinit()
 
@@ -25,7 +23,7 @@ except Exception as e:
     print("pwm_vs_timer_conflict:", e)
 else:
     # With fallback allocation enabled, PWM should use another available LINE counter.
-    print("pwm_vs_timer_conflict: no conflict (fallback counter allocated)")
+    print("pwm_vs_timer_conflict: fallback", pwm_conflict)
     pwm_conflict.deinit()
 finally:
     timer_owner.deinit()
@@ -72,5 +70,24 @@ try:
         Timer(3)
     except ValueError as e:
         print("timer_vs_counter_conflict:", e)
+finally:
+    counter_owner.deinit()
+
+# Counter/PWM ownership conflict on the same TCPWM instance, in both directions.
+pwm_owner = PWM("P16_2", freq=100, duty_u16=32767)
+try:
+    try:
+        Counter(2)
+    except ValueError as e:
+        print("counter_vs_pwm_conflict:", e)
+finally:
+    pwm_owner.deinit()
+
+counter_owner = Counter(2)
+try:
+    try:
+        PWM(2)
+    except ValueError as e:
+        print("pwm_vs_counter_conflict:", e)
 finally:
     counter_owner.deinit()
