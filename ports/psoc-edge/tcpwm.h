@@ -54,6 +54,11 @@ typedef struct _tcpwm_obj_t {
 } tcpwm_obj_t;
 
 uint32_t tcpwm_get_max_period(uint8_t id);
+// TCPWM0 counter number (0-7, 256-279) of the id.
+uint16_t tcpwm_get_counter(uint8_t id);
+// Id of a TCPWM0 counter number, or -1 if the counter is not available.
+int tcpwm_id_from_counter(uint32_t counter_num);
+bool tcpwm_is_free(uint8_t id);
 
 // Claims the counter for owner, whose handler is called on the counter interrupt.
 // Raises if the counter is already in use.
