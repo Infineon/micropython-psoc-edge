@@ -111,6 +111,28 @@ uint32_t tcpwm_get_max_period(uint8_t id) {
     return tcpwm_obj[id].period_max;
 }
 
+uint16_t tcpwm_get_counter(uint8_t id) {
+    return tcpwm_obj[id].cnt;
+}
+
+#define TCPWM_COUNTER_INDEX_CASE(_idx, _grp, _cnt) case _cnt: \
+        return _idx;
+int tcpwm_id_from_counter(uint32_t counter_num) {
+    // All the device counters (from the PDL) must be collected by make-pins.py.
+    MP_STATIC_ASSERT(TCPWM_NUM_ENTRIES == TCPWM_GRP_NR0_GRP_GRP_CNT_NR + TCPWM_GRP_NR1_GRP_GRP_CNT_NR);
+
+    switch (counter_num) {
+        MICROPY_PY_MACHINE_TCPWM0_FOR_ALL_COUNTERS(TCPWM_COUNTER_INDEX_CASE)
+        default:
+            return -1;
+    }
+}
+#undef TCPWM_COUNTER_INDEX_CASE
+
+bool tcpwm_is_free(uint8_t id) {
+    return tcpwm_obj[id].owner == MP_OBJ_NULL;
+}
+
 tcpwm_obj_t *tcpwm_obj_alloc(uint8_t id, mp_obj_t owner, tcpwm_owner_irq_handler_t handler) {
     tcpwm_obj_t *obj = &tcpwm_obj[id];
     if (obj->owner != MP_OBJ_NULL) {
@@ -178,21 +200,6 @@ void tcpwm_irq_deinit(tcpwm_obj_t *obj) {
 
 /******************************************************************************/
 // Legacy API by counter number, for PWM.
-
-// Map a TCPWM0 counter number to its id. Returns -1 if the counter is not available.
-#define TCPWM_COUNTER_INDEX_CASE(_idx, _grp, _cnt) case _cnt: \
-        return _idx;
-static int tcpwm_id_from_counter(uint32_t counter_num) {
-    // All the device counters (from the PDL) must be collected by make-pins.py.
-    MP_STATIC_ASSERT(TCPWM_NUM_ENTRIES == TCPWM_GRP_NR0_GRP_GRP_CNT_NR + TCPWM_GRP_NR1_GRP_GRP_CNT_NR);
-
-    switch (counter_num) {
-        MICROPY_PY_MACHINE_TCPWM0_FOR_ALL_COUNTERS(TCPWM_COUNTER_INDEX_CASE)
-        default:
-            return -1;
-    }
-}
-#undef TCPWM_COUNTER_INDEX_CASE
 
 static tcpwm_obj_t *tcpwm_obj_from_counter(uint32_t counter_num) {
     int id = tcpwm_id_from_counter(counter_num);
