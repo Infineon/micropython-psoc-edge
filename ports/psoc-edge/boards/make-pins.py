@@ -259,7 +259,6 @@ class PSE84PinGenerator(boardgen.PinGenerator):
 
         # TCPWM0 counter tracking
         self._tcpwm0_counters = []  # sorted unique TCPWM0 counter numbers of the device
-        self._pwm_counter_count = 0  # unique TCPWM0 counters with a LINE AF on an available pin
 
         # Trigger routing
         self._unhidden_peri0_tr_io_input = []
@@ -388,15 +387,11 @@ class PSE84PinGenerator(boardgen.PinGenerator):
                     counters.add(int(af.af_unit))
         return counters
 
-    # Collect the TCPWM0 counters:
-    # - The device counters are collected from the LINE AFs of all the pins in
-    #   the AF csv file (regardless of board availability). These provide the
-    #   stable Timer/Counter ids, which must not depend on the board pins.
-    # - The amount of PWM capable counters is collected from the LINE AFs of the
-    #   pins available in the board csv file.
+    # Collect the TCPWM0 counters of the device from the LINE AFs of all the
+    # pins in the AF csv file (regardless of board availability). These provide
+    # the stable Timer/Counter/PWM ids, which must not depend on the board pins.
     def add_tcpwm(self):
         self._tcpwm0_counters = sorted(self._tcpwm0_line_counters(self._pins))
-        self._pwm_counter_count = len(self._tcpwm0_line_counters(self.available_pins()))
 
     def add_peri_tr_ios(self):
         for pin in self.available_pins(exclude_hidden=True):
@@ -508,10 +503,6 @@ class PSE84PinGenerator(boardgen.PinGenerator):
         print(file=out_header)
         print(
             f"#define MICROPY_PY_MACHINE_TCPWM0_NUM_COUNTERS ({len(self._tcpwm0_counters)})",
-            file=out_header,
-        )
-        print(
-            f"#define MICROPY_PY_MACHINE_PWM_MAX_OBJS ({self._pwm_counter_count})",
             file=out_header,
         )
 
