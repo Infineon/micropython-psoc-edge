@@ -24,6 +24,9 @@
  * THE SOFTWARE.
  */
 
+// PWM output using TCPWM0 counters. The id (0-31) is the same TCPWM0 counter
+// id as for Timer and Counter, and the output pin is a TCPWM LINE pin of it.
+
 #include "py/runtime.h"
 #include "py/mphal.h"
 #include "modmachine.h"
@@ -31,102 +34,82 @@
 #include "cy_tcpwm_pwm.h"
 #include "mphalport.h"
 #include "machine_pin.h"
-#include "clk.h"
 #include "tcpwm.h"
-#include "genhdr/pins_af.h"
 
 typedef enum {
-    VALUE_NOT_SET = -1,
     DUTY_NOT_SET = 0,
     DUTY_U16,
     DUTY_NS
 } duty_type_t;
 
 typedef struct _machine_pwm_obj_t {
-    mp_obj_base_t base;                     /**< MicroPython base object */
-    cy_stc_tcpwm_pwm_config_t pwm_obj;      /**< PDL PWM configuration struct */
-    const machine_pin_obj_t *pin;           /**< Resolved GPIO pin object for PWM output */
-    const machine_pin_af_obj_t *pin_af;      /**< TCPWM alternate function selected for the output pin */
-    uint32_t counter_num;                   /**< TCPWM0 counter index assigned to this PWM instance */
-    en_clk_dst_t pclk_dst;                  /**< PCLK clock destination for this counter's clock assignment */
-    pclk_div_obj_t *pclk_div;
-    uint32_t frequency;                     /**< PWM output frequency in Hz */
-    duty_type_t duty_type;                  /**< Indicates whether duty is set as DUTY_U16 or DUTY_NS */
-    mp_int_t duty;                          /**< Duty cycle value: 0-65535 if DUTY_U16, nanoseconds if DUTY_NS */
+    mp_obj_base_t base;
+    uint8_t id;                             /**< 0..31, same TCPWM0 counter ids as Timer and Counter */
+    bool active;                            /**< Output running and routed to the pin */
     bool invert;                            /**< If true, inverts the PWM output signal polarity */
+    duty_type_t duty_type;                  /**< DUTY_U16, DUTY_NS, or DUTY_NOT_SET */
+    mp_int_t duty;                          /**< 0-65535 if DUTY_U16, nanoseconds if DUTY_NS */
+    uint32_t frequency;                     /**< PWM output frequency in Hz, 0 if not set */
+    tcpwm_obj_t *tcpwm;                     /**< Claimed TCPWM0 counter, NULL after deinit() */
+    mp_hal_pin_obj_t pin;                   /**< Output pin, NULL until resolved by init() */
+    const machine_pin_af_obj_t *pin_af;     /**< TCPWM LINE alternate function of the pin for this counter */
+    cy_stc_tcpwm_pwm_config_t pwm_cfg;      /**< PDL PWM configuration struct */
 } machine_pwm_obj_t;
 
 // Sentinel value meaning "no trigger"; masked with 0x3U when assigned to 2-bit inputMode fields.
-#define CYBSP_PWM_LED_CTRL_INPUT_DISABLED 0x7U
-#define PWM_TCPWM_CLK_HZ        1000000UL
-
-#define pwm_assert_raise_val(msg, ret)   if (ret != CY_RSLT_SUCCESS) { \
-        mp_raise_msg_varg(&mp_type_ValueError, MP_ERROR_TEXT(msg), ret); \
-}
+#define PWM_INPUT_DISABLED      (0x7U)
+#define PWM_TCPWM_CLK_HZ        (1000000UL)
 
 /* Unit conversion macros */
- #define pwm_duty_cycle_ns_to_u16(duty_ns, freq)        ((int)(((float)(duty_ns * freq) / (float)1000000000) * (float)65536) - 1)
- #define pwm_duty_cycle_u16_to_ns(duty_u16, freq)       ((int)(((float)(duty_u16 + 1) / (float)65536) * ((float)1000000000 / (float)freq)))
- #define pwm_duty_cycle_u16_to_percent(duty_u16)        ((float)(duty_u16 + 1) * 100 / (float)65536)
- #define pwm_duty_cycle_ns_to_percent(duty_ns, freq)    ((float)((duty_ns) * 100) / (float)(1000000000 / freq))
- #define pwm_duty_cycle_percent_to_compare(duty_percent, period) ((int)(((float)duty_percent / (float)100) * (float)period))
- #define pwm_freq_to_period_us(freq)                    ((uint32_t)(1000000 / freq))
- #define pwm_period_ns_to_us(period_ns)                 ((uint32_t)(period_ns / 1000))
- #define pwm_duty_cycle_u16_to_compare(duty_u16, period) ((int)(((float)(duty_u16 + 1) / (float)65536) * (float)period))
+#define pwm_duty_cycle_ns_to_u16(duty_ns, freq)        ((int)(((float)(duty_ns * freq) / (float)1000000000) * (float)65536) - 1)
+#define pwm_duty_cycle_u16_to_ns(duty_u16, freq)       ((int)(((float)(duty_u16 + 1) / (float)65536) * ((float)1000000000 / (float)freq)))
+#define pwm_duty_cycle_u16_to_percent(duty_u16)        ((float)(duty_u16 + 1) * 100 / (float)65536)
+#define pwm_duty_cycle_ns_to_percent(duty_ns, freq)    ((float)((duty_ns) * 100) / (float)(1000000000 / freq))
+#define pwm_duty_cycle_u16_to_compare(duty_u16, period) ((int)(((float)(duty_u16 + 1) / (float)65536) * (float)period))
 
-static machine_pwm_obj_t *pwm_obj[MICROPY_PY_MACHINE_PWM_MAX_OBJS] = { NULL };
+// One PWM object per id, kept alive by the GC as a root pointer.
+MP_REGISTER_ROOT_POINTER(struct _machine_pwm_obj_t *machine_pwm_obj[MICROPY_PY_MACHINE_TCPWM0_NUM_COUNTERS]);
 
-static const machine_pin_af_obj_t *pwm_pin_af_find_and_alloc(machine_pwm_obj_t *self) {
+// Returns the live PWM object driving pin, or NULL if there is none.
+static machine_pwm_obj_t *machine_pwm_find_by_pin(mp_hal_pin_obj_t pin) {
+    for (uint8_t i = 0; i < TCPWM_NUM_ENTRIES; i++) {
+        machine_pwm_obj_t *self = MP_STATE_PORT(machine_pwm_obj[i]);
+        if (self != NULL && self->pin == pin) {
+            return self;
+        }
+    }
+    return NULL;
+}
+
+// Resolves the id for an output pin: the id of the live PWM on the pin, or
+// the first free TCPWM counter with a LINE output on the pin.
+static uint8_t machine_pwm_id_from_pin(mp_hal_pin_obj_t pin) {
+    machine_pwm_obj_t *live = machine_pwm_find_by_pin(pin);
+    if (live != NULL) {
+        return live->id;
+    }
+
     bool has_pwm_af = false;
-    for (uint8_t i = 0; i < self->pin->af_num; i++) {
-        const machine_pin_af_obj_t *af = &self->pin->af[i];
+    for (uint8_t i = 0; i < pin->af_num; i++) {
+        const machine_pin_af_obj_t *af = &pin->af[i];
         if (af->signal != MACHINE_PIN_AF_SIGNAL_TCPWM_LINE) {
             continue;
         }
+        int id = tcpwm_id_from_counter(af->unit);
+        if (id < 0) {
+            continue;
+        }
         has_pwm_af = true;
-        if (machine_tcpwm_counter_try_alloc(af->unit, MP_OBJ_FROM_PTR(self))) {
-            self->counter_num = af->unit;
-            self->pclk_dst = machine_tcpwm_counter_pclk(self->counter_num);
-            return af;
+        if (tcpwm_is_free(id)) {
+            return (uint8_t)id;
         }
     }
 
     if (has_pwm_af) {
         mp_raise_msg_varg(&mp_type_ValueError,
-            MP_ERROR_TEXT("No free TCPWM counter is available for Pin %q"), self->pin->name);
+            MP_ERROR_TEXT("No free TCPWM counter is available for Pin %q"), pin->name);
     }
-    mp_raise_msg_varg(&mp_type_ValueError, MP_ERROR_TEXT("Pin %q does not support PWM output"), self->pin->name);
-}
-
-// Search the instance pool for an existing PWM object on the given port/pin; returns NULL if not found.
-static inline machine_pwm_obj_t *pwm_obj_find_by_pin(uint8_t port, uint8_t pin) {
-    for (uint8_t i = 0; i < MICROPY_PY_MACHINE_PWM_MAX_OBJS; i++) {
-        if (pwm_obj[i] != NULL && pwm_obj[i]->pin->port == port && pwm_obj[i]->pin->pin == pin) {
-            return pwm_obj[i];
-        }
-    }
-    return NULL;
-}
-
-// Allocate and return a new PWM object from the instance pool; returns NULL if the pool is full.
-static inline machine_pwm_obj_t *pwm_obj_alloc(void) {
-    for (uint8_t i = 0; i < MICROPY_PY_MACHINE_PWM_MAX_OBJS; i++) {
-        if (pwm_obj[i] == NULL) {
-            pwm_obj[i] = mp_obj_malloc(machine_pwm_obj_t, &machine_pwm_type);
-            return pwm_obj[i];
-        }
-    }
-    return NULL;
-}
-
-// Release a PWM object slot back to the instance pool.
-static inline void pwm_obj_free(machine_pwm_obj_t *pwm_obj_ptr) {
-    for (uint8_t i = 0; i < MICROPY_PY_MACHINE_PWM_MAX_OBJS; i++) {
-        if (pwm_obj[i] == pwm_obj_ptr) {
-            pwm_obj[i] = NULL;
-            return;
-        }
-    }
+    mp_raise_msg_varg(&mp_type_ValueError, MP_ERROR_TEXT("Pin %q does not support PWM output"), pin->name);
 }
 
 // Raise ValueError if duty_ns exceeds the period length for the given frequency.
@@ -136,345 +119,391 @@ static void pwm_duty_ns_assert(mp_int_t duty_ns, uint32_t freq) {
     }
 }
 
-// Configure the GPIO pin to route the TCPWM output via HSIOM.
-static void pwm_pin_config(machine_pwm_obj_t *self) {
-    GPIO_PRT_Type *port = Cy_GPIO_PortToAddr(self->pin->port);
-    Cy_GPIO_SetHSIOM(port, self->pin->pin, self->pin_af->idx);
-    Cy_GPIO_SetDrivemode(port, self->pin->pin, CY_GPIO_DM_STRONG_IN_OFF);
-}
-
 // Restore the GPIO pin to plain GPIO mode (Hi-Z, no peripheral routing)
-static void pwm_pin_restore(const machine_pin_obj_t *pin) {
+static void pwm_pin_restore(mp_hal_pin_obj_t pin) {
     GPIO_PRT_Type *port = Cy_GPIO_PortToAddr(pin->port);
     Cy_GPIO_SetHSIOM(port, pin->pin, HSIOM_SEL_GPIO);
     Cy_GPIO_SetDrivemode(port, pin->pin, CY_GPIO_DM_HIGHZ);
 }
 
-// Reconfigure and restart the TCPWM counter using the current pwm_obj config struct.
-static void pwm_restart(machine_pwm_obj_t *self) {
-    Cy_TCPWM_PWM_Disable(TCPWM0, self->counter_num);
-    cy_en_tcpwm_status_t result = Cy_TCPWM_PWM_Init(TCPWM0, self->counter_num, &self->pwm_obj);
-    pwm_assert_raise_val("PWM init failed with return code %lx !", result);
-    Cy_TCPWM_PWM_Enable(TCPWM0, self->counter_num);
-    Cy_TCPWM_TriggerReloadOrIndex_Single(TCPWM0, self->counter_num);
+// Default PDL PWM configuration. Period, compare and polarity are set by pwm_apply_config().
+static void pwm_config_defaults(cy_stc_tcpwm_pwm_config_t *cfg) {
+    *cfg = (cy_stc_tcpwm_pwm_config_t) {
+        .pwmMode = CY_TCPWM_PWM_MODE_PWM,
+        .clockPrescaler = CY_TCPWM_PWM_PRESCALER_DIVBY_1,
+        .pwmAlignment = CY_TCPWM_PWM_LEFT_ALIGN,
+        .deadTimeClocks = 0U,
+        .runMode = CY_TCPWM_PWM_CONTINUOUS,
+        .enablePeriodSwap = false,
+        .enableCompareSwap = false,
+        .interruptSources = 0U,
+        .invertPWMOutN = CY_TCPWM_PWM_INVERT_ENABLE,
+        .killMode = CY_TCPWM_PWM_ASYNC_KILL,
+        .swapInputMode = PWM_INPUT_DISABLED & 0x3U,
+        .swapInput = CY_TCPWM_INPUT_0,
+        .reloadInputMode = PWM_INPUT_DISABLED & 0x3U,
+        .reloadInput = CY_TCPWM_INPUT_0,
+        .startInputMode = PWM_INPUT_DISABLED & 0x3U,
+        .startInput = CY_TCPWM_INPUT_0,
+        .killInputMode = PWM_INPUT_DISABLED & 0x3U,
+        .killInput = CY_TCPWM_INPUT_0,
+        .countInputMode = PWM_INPUT_DISABLED & 0x3U,
+        .countInput = CY_TCPWM_INPUT_1,
+        .swapOverflowUnderflow = false,
+        .immediateKill = false,
+        .tapsEnabled = CY_TCPWM_INPUT_0,
+        .compare2 = CY_TCPWM_GRP_CNT_CC0_DEFAULT,
+        .compare3 = CY_TCPWM_GRP_CNT_CC0_BUFF_DEFAULT,
+        .enableCompare1Swap = false,
+        .compare0MatchUp = true,
+        .compare0MatchDown = false,
+        .compare1MatchUp = true,
+        .compare1MatchDown = false,
+        .kill1InputMode = PWM_INPUT_DISABLED & 0x3U,
+        .kill1Input = CY_TCPWM_INPUT_0,
+        .pwmOnDisable = CY_TCPWM_PWM_OUTPUT_HIGHZ,
+        .trigger0Event = CY_TCPWM_CNT_TRIGGER_ON_DISABLED,
+        .trigger1Event = CY_TCPWM_CNT_TRIGGER_ON_DISABLED,
+        .reloadLineSelect = false,
+        .line_out_sel = CY_TCPWM_OUTPUT_PWM_SIGNAL,
+        .linecompl_out_sel = CY_TCPWM_OUTPUT_INVERTED_PWM_SIGNAL,
+        .line_out_sel_buff = CY_TCPWM_OUTPUT_PWM_SIGNAL,
+        .linecompl_out_sel_buff = CY_TCPWM_OUTPUT_INVERTED_PWM_SIGNAL,
+        .deadTimeClocks_linecompl_out = 0U,
+    };
 }
 
 // Compute period and compare register values from the stored frequency/duty and write to the PDL config struct.
-static void pwm_config(machine_pwm_obj_t *self) {
-    if (self->frequency == 0) {
-        mp_raise_ValueError(MP_ERROR_TEXT("PWM frequency must be greater than 0"));
-    }
+static void pwm_apply_config(machine_pwm_obj_t *self) {
     uint32_t period = PWM_TCPWM_CLK_HZ / self->frequency;
-    uint32_t period_max = machine_tcpwm_counter_period_max(self->counter_num);
-    if (period > period_max) {
+    self->pwm_cfg.period0 = period;
+    self->pwm_cfg.period1 = period;
+
+    int duty_u16 = (self->duty_type == DUTY_U16)
+        ? (int)self->duty
+        : pwm_duty_cycle_ns_to_u16(self->duty, self->frequency);
+    self->pwm_cfg.compare0 = pwm_duty_cycle_u16_to_compare(duty_u16, period);
+    self->pwm_cfg.compare1 = pwm_duty_cycle_u16_to_compare(duty_u16, period);
+
+    self->pwm_cfg.invertPWMOut = self->invert;
+}
+
+// Claims the TCPWM0 counter and the id slot for this object. Safe to call
+// repeatedly, and raises if another object owns the counter.
+static void machine_pwm_claim(machine_pwm_obj_t *self) {
+    if (self->tcpwm == NULL) {
+        self->tcpwm = tcpwm_obj_alloc(self->id, MP_OBJ_FROM_PTR(self), NULL);
+    }
+    MP_STATE_PORT(machine_pwm_obj[self->id]) = self;
+}
+
+// Stops the output and restores the pin to GPIO.
+static void machine_pwm_stop(machine_pwm_obj_t *self) {
+    if (self->active) {
+        Cy_TCPWM_PWM_Disable(self->tcpwm->tcpwm, self->tcpwm->cnt);
+        pwm_pin_restore(self->pin);
+        self->active = false;
+    }
+}
+
+// (Re)starts the output with the stored configuration.
+static void machine_pwm_start(machine_pwm_obj_t *self) {
+    TCPWM_Type *base = self->tcpwm->tcpwm;
+    uint32_t cnt = self->tcpwm->cnt;
+    tcpwm_clock_init(self->tcpwm, PWM_TCPWM_CLK_HZ);
+
+    pwm_apply_config(self);
+    Cy_TCPWM_PWM_Disable(base, cnt);
+    cy_en_tcpwm_status_t rslt = Cy_TCPWM_PWM_Init(base, cnt, &self->pwm_cfg);
+    if (rslt != CY_TCPWM_SUCCESS) {
         mp_raise_msg_varg(&mp_type_ValueError,
-            MP_ERROR_TEXT("PWM frequency too low for 16-bit counter %lu; period %lu exceeds %lu ticks"),
-            (unsigned long)self->counter_num,
-            (unsigned long)period,
-            (unsigned long)period_max);
+            MP_ERROR_TEXT("PWM(%u) init failed (PDL error 0x%lx)"),
+            (unsigned)self->id, (unsigned long)rslt);
     }
-    self->pwm_obj.period0 = period;
-    self->pwm_obj.period1 = period;
+    Cy_TCPWM_PWM_Enable(base, cnt);
+    Cy_TCPWM_TriggerReloadOrIndex_Single(base, cnt);
 
-    if (self->duty_type == DUTY_U16) {
-        self->pwm_obj.compare0 = pwm_duty_cycle_u16_to_compare(self->duty, self->pwm_obj.period0);
-        self->pwm_obj.compare1 = pwm_duty_cycle_u16_to_compare(self->duty, self->pwm_obj.period1);
-    } else if (self->duty_type == DUTY_NS) {
-        int duty_u16 = pwm_duty_cycle_ns_to_u16(self->duty, self->frequency);
-        self->pwm_obj.compare0 = pwm_duty_cycle_u16_to_compare(duty_u16, self->pwm_obj.period0);
-        self->pwm_obj.compare1 = pwm_duty_cycle_u16_to_compare(duty_u16, self->pwm_obj.period1);
+    if (!self->active) {
+        // Route the pin last, so that it never drives without a running counter.
+        mp_hal_pin_af_config_t pin_cfg = {
+            .pin = self->pin,
+            .signal = MACHINE_PIN_AF_SIGNAL_TCPWM_LINE,
+            .cy_drive_mode = CY_GPIO_DM_STRONG_IN_OFF,
+            .init_value = 0,
+            .af = self->pin_af,
+        };
+        mp_hal_periph_pins_af_init(&pin_cfg, 1);
+        self->active = true;
     }
-
-    self->pwm_obj.invertPWMOut = self->invert;
 }
 
+// Validates the given settings (None if not given) before changing the object,
+// so a failed call leaves a running output untouched. Settings not given keep
+// their current value. The output starts once both freq and a duty are set.
+static void machine_pwm_configure(machine_pwm_obj_t *self, mp_obj_t pin_in, mp_obj_t freq_in,
+    mp_obj_t duty_u16_in, mp_obj_t duty_ns_in, mp_obj_t invert_in) {
 
-static void machine_pwm_configure_clock(machine_pwm_obj_t *self) {
-    // TCPWM base clock: PCLK 100 MHz divided to 1 MHz for usable duty resolution at practical
-    // frequencies. Divider register value 99 = divisor 100: 100 MHz / 100 = 1 MHz.
-    // At 1 MHz a 32-bit counter gives period0 = 1,000,000 at 1 Hz and 1,000 at 1 kHz.
-    // Maximum PWM output frequency = PWM_TCPWM_CLK_HZ / 2 = 500 kHz (period0 = 2).
-
-    /**
-     * TODO: The divider does not need to be fixed, it can be adjusted based on the
-     * required frequency. This will allow for a wider range of frequencies to be
-     * used.
-     */
-    if (self->pclk_div != NULL) {
-        return;
-    }
-    machine_tcpwm_slave_init(self->pclk_dst);
-
-    uint32_t clock_freq = pclk_div_get_input_freq(self->pclk_dst);
-    if (clock_freq == 0) {
-        mp_raise_msg_varg(&mp_type_ValueError, MP_ERROR_TEXT("failed to get clock frequency for PWM(%u)"), self->counter_num);
-    }
-
-    uint32_t divider = (uint32_t)(clock_freq / PWM_TCPWM_CLK_HZ) - 1;
-
-    self->pclk_div = pclk_div_init(self->pclk_dst, divider, 0);
-    if (self->pclk_div == NULL) {
-        mp_raise_msg_varg(&mp_type_ValueError, MP_ERROR_TEXT("failed to init pclk divider for PWM(%u)"), self->counter_num);
+    /* -- Output pin: a given pin, or the counter's pin if none is set yet -- */
+    mp_hal_pin_obj_t pin = self->pin;
+    const machine_pin_af_obj_t *pin_af = self->pin_af;
+    if (pin_in != mp_const_none || pin == NULL) {
+        uint16_t cnt = tcpwm_get_counter(self->id);
+        if (pin_in == mp_const_none && machine_pin_get_af_pin(cnt, MACHINE_PIN_AF_SIGNAL_TCPWM_LINE) == NULL) {
+            mp_raise_msg_varg(&mp_type_ValueError, MP_ERROR_TEXT("PWM(%u) has no output pin"), (unsigned)self->id);
+        }
+        mp_hal_pin_af_config_t pin_cfg = MP_HAL_PIN_AF_CONF_INIT_GPIO_SIGNAL(CY_GPIO_DM_STRONG_IN_OFF, 0, MACHINE_PIN_AF_SIGNAL_TCPWM_LINE);
+        mp_hal_periph_pins_af_resolve(&pin_cfg, 1, MACHINE_PIN_AF_FN_TCPWM, cnt, &pin_in);
+        pin = pin_cfg.pin;
+        pin_af = pin_cfg.af;
+        machine_pwm_obj_t *other = machine_pwm_find_by_pin(pin);
+        if (other != NULL && other != self) {
+            mp_raise_msg_varg(&mp_type_ValueError,
+                MP_ERROR_TEXT("Pin %q is already used by PWM(%u)"), pin->name, (unsigned)other->id);
+        }
     }
 
+    /* -- Frequency -- */
+    uint32_t freq = self->frequency;
+    if (freq_in != mp_const_none) {
+        mp_int_t f = mp_obj_get_int(freq_in);
+        if (f <= 0) {
+            mp_raise_ValueError(MP_ERROR_TEXT("PWM frequency must be greater than 0"));
+        }
+        if ((uint32_t)f > PWM_TCPWM_CLK_HZ / 2) {
+            mp_raise_msg_varg(&mp_type_ValueError,
+                MP_ERROR_TEXT("PWM frequency must not exceed %lu Hz"), (unsigned long)(PWM_TCPWM_CLK_HZ / 2));
+        }
+        freq = (uint32_t)f;
+    }
+
+    /* -- Duty -- */
+    if (duty_u16_in != mp_const_none && duty_ns_in != mp_const_none) {
+        mp_raise_ValueError(MP_ERROR_TEXT("PWM duty should be specified only in one format"));
+    }
+    duty_type_t duty_type = self->duty_type;
+    mp_int_t duty = self->duty;
+    if (duty_u16_in != mp_const_none) {
+        duty = mp_obj_get_int(duty_u16_in);
+        if (duty > 65535) {
+            duty = 65535;
+        }
+        duty_type = DUTY_U16;
+    } else if (duty_ns_in != mp_const_none) {
+        duty = mp_obj_get_int(duty_ns_in);
+        duty_type = DUTY_NS;
+    }
+
+    /* -- Invert -- */
+    bool invert = (invert_in != mp_const_none) ? mp_obj_is_true(invert_in) : self->invert;
+
+    /* -- Period limit of the counter width, and duty_ns within the period -- */
+    if (freq != 0) {
+        uint32_t period = PWM_TCPWM_CLK_HZ / freq;
+        uint32_t period_max = tcpwm_get_max_period(self->id);
+        if (period > period_max) {
+            mp_raise_msg_varg(&mp_type_ValueError,
+                MP_ERROR_TEXT("PWM frequency too low for 16-bit counter %u; period %lu exceeds %lu ticks"),
+                (unsigned)tcpwm_get_counter(self->id), (unsigned long)period, (unsigned long)period_max);
+        }
+        if (duty_type == DUTY_NS) {
+            pwm_duty_ns_assert(duty, freq);
+        }
+    }
+
+    // Claim again, in case init() is called after deinit().
+    machine_pwm_claim(self);
+
+    nlr_buf_t nlr;
+    if (nlr_push(&nlr) == 0) {
+        if (pin != self->pin) {
+            // Release the previous pin before routing the new one.
+            machine_pwm_stop(self);
+        }
+        self->pin = pin;
+        self->pin_af = pin_af;
+        self->frequency = freq;
+        self->duty_type = duty_type;
+        self->duty = duty;
+        self->invert = invert;
+        if (freq != 0 && duty_type != DUTY_NOT_SET) {
+            machine_pwm_start(self);
+        }
+        nlr_pop();
+    } else {
+        // Keep the counter claimed, so that init() can be retried.
+        machine_pwm_stop(self);
+        nlr_jump(nlr.ret_val);
+    }
 }
 
-// Parse freq/duty_u16/duty_ns/invert args, configure the hardware, and start the PWM counter.
-static void mp_machine_pwm_init_helper(machine_pwm_obj_t *self, size_t n_args, const mp_obj_t *pos_args, mp_map_t *kw_args) {
-    enum { ARG_freq, ARG_duty_u16, ARG_duty_ns, ARG_invert};
+// Parses the init() arguments. dest_pin is the pin given as the constructor's dest, or None.
+static void machine_pwm_init_args(machine_pwm_obj_t *self, mp_obj_t dest_pin,
+    size_t n_args, const mp_obj_t *pos_args, mp_map_t *kw_args) {
 
+    enum { ARG_pin, ARG_freq, ARG_duty_u16, ARG_duty_ns, ARG_invert };
     static const mp_arg_t allowed_args[] = {
-        { MP_QSTR_freq,     MP_ARG_REQUIRED | MP_ARG_KW_ONLY | MP_ARG_INT },
-        { MP_QSTR_duty_u16, MP_ARG_KW_ONLY | MP_ARG_INT,  {.u_int = VALUE_NOT_SET} },
-        { MP_QSTR_duty_ns,  MP_ARG_KW_ONLY | MP_ARG_INT,  {.u_int = VALUE_NOT_SET} },
-        { MP_QSTR_invert,   MP_ARG_KW_ONLY | MP_ARG_BOOL, {.u_bool = false} },
+        { MP_QSTR_pin,      MP_ARG_KW_ONLY | MP_ARG_OBJ, {.u_rom_obj = MP_ROM_NONE} },
+        { MP_QSTR_freq,     MP_ARG_KW_ONLY | MP_ARG_OBJ, {.u_rom_obj = MP_ROM_NONE} },
+        { MP_QSTR_duty_u16, MP_ARG_KW_ONLY | MP_ARG_OBJ, {.u_rom_obj = MP_ROM_NONE} },
+        { MP_QSTR_duty_ns,  MP_ARG_KW_ONLY | MP_ARG_OBJ, {.u_rom_obj = MP_ROM_NONE} },
+        { MP_QSTR_invert,   MP_ARG_KW_ONLY | MP_ARG_OBJ, {.u_rom_obj = MP_ROM_NONE} },
     };
 
     mp_arg_val_t args[MP_ARRAY_SIZE(allowed_args)];
-    mp_arg_parse_all(n_args, pos_args, kw_args,
-        MP_ARRAY_SIZE(allowed_args), allowed_args, args);
+    mp_arg_parse_all(n_args, pos_args, kw_args, MP_ARRAY_SIZE(allowed_args), allowed_args, args);
 
-    if (args[ARG_freq].u_int <= 0) {
-        mp_raise_ValueError(MP_ERROR_TEXT("PWM frequency must be greater than 0"));
-    }
-    if ((uint32_t)args[ARG_freq].u_int > PWM_TCPWM_CLK_HZ / 2) {
-        mp_raise_msg_varg(&mp_type_ValueError,
-            MP_ERROR_TEXT("PWM frequency must not exceed %lu Hz"), (unsigned long)(PWM_TCPWM_CLK_HZ / 2));
-    }
-
-    if (args[ARG_duty_u16].u_int != VALUE_NOT_SET &&
-        args[ARG_duty_ns].u_int != VALUE_NOT_SET) {
-        mp_raise_ValueError(MP_ERROR_TEXT("PWM duty should be specified only in one format"));
+    mp_obj_t pin = args[ARG_pin].u_obj;
+    if (dest_pin != mp_const_none) {
+        if (pin != mp_const_none) {
+            mp_raise_TypeError(MP_ERROR_TEXT("PWM pin given twice"));
+        }
+        pin = dest_pin;
     }
 
-    self->frequency = (uint32_t)args[ARG_freq].u_int;
-
-    if (args[ARG_duty_u16].u_int != VALUE_NOT_SET) {
-        self->duty = args[ARG_duty_u16].u_int > 65535 ? 65535 : args[ARG_duty_u16].u_int;
-        self->duty_type = DUTY_U16;
-    } else if (args[ARG_duty_ns].u_int != VALUE_NOT_SET) {
-        pwm_duty_ns_assert(args[ARG_duty_ns].u_int, self->frequency);
-        self->duty = args[ARG_duty_ns].u_int;
-        self->duty_type = DUTY_NS;
-    } else {
-        mp_raise_ValueError(MP_ERROR_TEXT("PWM duty should be specified in either ns or u16"));
-    }
-
-    self->invert = args[ARG_invert].u_bool;
-
-    /* Apply frequency and duty cycle to the PWM config struct */
-    pwm_config(self);
-
-    /* Route the TCPWM output to the configured GPIO pin */
-    pwm_pin_config(self);
-
-    machine_pwm_configure_clock(self);
-
-    cy_en_tcpwm_status_t result = Cy_TCPWM_PWM_Init(TCPWM0,
-        self->counter_num, &self->pwm_obj);
-    pwm_assert_raise_val("PWM init failed with return code %lx !", result);
-
-    /* Enable the TCPWM block */
-    Cy_TCPWM_PWM_Enable(TCPWM0, self->counter_num);
-
-    /* Start the PWM */
-    Cy_TCPWM_TriggerReloadOrIndex_Single(TCPWM0, self->counter_num);
+    machine_pwm_configure(self, pin, args[ARG_freq].u_obj, args[ARG_duty_u16].u_obj,
+        args[ARG_duty_ns].u_obj, args[ARG_invert].u_obj);
 }
 
-// Print a human-readable representation: pin name, frequency, and duty cycle percentage.
+// PWM.init(*, pin, freq, duty_u16, duty_ns, invert)
+static void mp_machine_pwm_init_helper(machine_pwm_obj_t *self, size_t n_args, const mp_obj_t *pos_args, mp_map_t *kw_args) {
+    machine_pwm_init_args(self, mp_const_none, n_args, pos_args, kw_args);
+}
+
+// Print the id, pin, and when running, the frequency and duty cycle percentage.
 static void mp_machine_pwm_print(const mp_print_t *print, mp_obj_t self_in, mp_print_kind_t kind) {
     machine_pwm_obj_t *self = MP_OBJ_TO_PTR(self_in);
-    mp_printf(print, "PWM(Pin.cpu.%q, freq=%u, duty=%.2f%%)",
-        self->pin->name,
-        self->frequency,
-        self->duty_type == DUTY_U16 ? pwm_duty_cycle_u16_to_percent(self->duty) : pwm_duty_cycle_ns_to_percent(self->duty, self->frequency));
+    if (self->pin == NULL) {
+        mp_printf(print, "PWM(id=%u)", (unsigned)self->id);
+    } else if (!self->active) {
+        mp_printf(print, "PWM(id=%u, pin=%q)", (unsigned)self->id, self->pin->name);
+    } else {
+        mp_printf(print, "PWM(id=%u, pin=%q, freq=%u, duty=%.2f%%)",
+            (unsigned)self->id,
+            self->pin->name,
+            (unsigned)self->frequency,
+            self->duty_type == DUTY_U16 ? pwm_duty_cycle_u16_to_percent(self->duty) : pwm_duty_cycle_ns_to_percent(self->duty, self->frequency));
+    }
 }
 
-// Constructor: resolve the pin, allocate an instance, apply the default PDL config, then call init_helper.
-static mp_obj_t mp_machine_pwm_make_new(const mp_obj_type_t *type, size_t n_args, size_t n_kw, const mp_obj_t *args) {
+// PWM.deinit(): stops the output and releases the counter. The pin is kept for a later init().
+static void mp_machine_pwm_deinit(machine_pwm_obj_t *self) {
+    machine_pwm_stop(self);
+    if (self->tcpwm != NULL) {
+        tcpwm_obj_free(self->tcpwm);
+        self->tcpwm = NULL;
+    }
+    self->frequency = 0;
+    self->duty_type = DUTY_NOT_SET;
+    self->duty = 0;
+    self->invert = false;
+    // A stale object must not release a newer PWM created for the same id.
+    if (MP_STATE_PORT(machine_pwm_obj[self->id]) == self) {
+        MP_STATE_PORT(machine_pwm_obj[self->id]) = NULL;
+    }
+}
 
-    // Check number of arguments: dest is required
+// PWM(dest, *, pin, freq, duty_u16, duty_ns, invert)
+// dest is either the id (0-31) or the output pin. The constructor sets the
+// identity, everything else is delegated to init. Constructing an id or pin
+// already in use returns that same object.
+static mp_obj_t mp_machine_pwm_make_new(const mp_obj_type_t *type, size_t n_args, size_t n_kw, const mp_obj_t *args) {
     mp_arg_check_num(n_args, n_kw, 1, MP_OBJ_FUN_ARGS_MAX, true);
 
-    // Resolve dest to a pin object (accepts Pin object, board name string, or CPU name string)
-    const machine_pin_obj_t *pin = machine_pin_get_pin_obj(args[0]);
-
-    // Reject if a PWM instance already exists for this pin
-    if (pwm_obj_find_by_pin(pin->port, pin->pin) != NULL) {
-        mp_raise_msg_varg(&mp_type_ValueError,
-            MP_ERROR_TEXT("PWM instance for Pin %q already exists, call deinit() first"), pin->name);
+    mp_obj_t dest_pin = mp_const_none;
+    mp_int_t id;
+    if (mp_obj_is_int(args[0])) {
+        id = mp_obj_get_int(args[0]);
+        if (id < 0 || id >= TCPWM_NUM_ENTRIES) {
+            mp_raise_msg_varg(&mp_type_ValueError,
+                MP_ERROR_TEXT("PWM id must be in range 0-%d"), TCPWM_NUM_ENTRIES - 1);
+        }
+    } else {
+        dest_pin = args[0];
+        id = machine_pwm_id_from_pin(mp_hal_get_pin_obj(dest_pin));
     }
 
-    // Allocate a new instance from the PWM object pool.
-    machine_pwm_obj_t *self = pwm_obj_alloc();
-    if (self == NULL) {
-        mp_raise_msg_varg(&mp_type_ValueError, MP_ERROR_TEXT("PWM: maximum number of instances (%d) reached"), MICROPY_PY_MACHINE_PWM_MAX_OBJS);
+    machine_pwm_obj_t *self = MP_STATE_PORT(machine_pwm_obj[id]);
+    bool is_new_obj = (self == NULL);
+    if (is_new_obj) {
+        self = mp_obj_malloc(machine_pwm_obj_t, &machine_pwm_type);
+        self->id = (uint8_t)id;
+        self->active = false;
+        self->invert = false;
+        self->duty_type = DUTY_NOT_SET;
+        self->duty = 0;
+        self->frequency = 0;
+        self->tcpwm = NULL;
+        self->pin = NULL;
+        self->pin_af = NULL;
+        pwm_config_defaults(&self->pwm_cfg);
     }
 
-    self->pin = pin;
-    self->counter_num = UINT32_MAX;
-    self->pclk_div = NULL;
-
-    nlr_buf_t nl_af;
-    if (nlr_push(&nl_af) == 0) {
-        self->pin_af = pwm_pin_af_find_and_alloc(self);
+    nlr_buf_t nlr;
+    if (nlr_push(&nlr) == 0) {
+        machine_pwm_claim(self);
+        // A new object always resolves its pin, a live one is only changed by extra arguments.
+        if (is_new_obj || n_args > 1 || n_kw > 0) {
+            mp_map_t kw_args;
+            mp_map_init_fixed_table(&kw_args, n_kw, args + n_args);
+            machine_pwm_init_args(self, dest_pin, n_args - 1, args + 1, &kw_args);
+        }
         nlr_pop();
     } else {
-        if (self->counter_num != UINT32_MAX) {
-            // If a counter was tentatively allocated, it is released as well.
-            machine_tcpwm_counter_free(self->counter_num, MP_OBJ_FROM_PTR(self));
+        // Only release an object created here. A live object is kept, as on a failed init().
+        if (is_new_obj) {
+            mp_machine_pwm_deinit(self);
         }
-        pwm_obj_free(self);
-        nlr_jump(nl_af.ret_val);
-    }
-
-    // Default config parameters for the PWM object.
-    self->pwm_obj.pwmMode = CY_TCPWM_PWM_MODE_PWM;
-    self->pwm_obj.clockPrescaler = CY_TCPWM_PWM_PRESCALER_DIVBY_1;
-    self->pwm_obj.pwmAlignment = CY_TCPWM_PWM_LEFT_ALIGN;
-    self->pwm_obj.deadTimeClocks = 0U;
-    self->pwm_obj.runMode = CY_TCPWM_PWM_CONTINUOUS;
-    self->pwm_obj.enablePeriodSwap = false;
-    self->pwm_obj.enableCompareSwap = false;
-    self->pwm_obj.interruptSources = 0U;
-    self->pwm_obj.invertPWMOutN = CY_TCPWM_PWM_INVERT_ENABLE;
-    self->pwm_obj.killMode = CY_TCPWM_PWM_ASYNC_KILL;
-    self->pwm_obj.swapInputMode = CYBSP_PWM_LED_CTRL_INPUT_DISABLED & 0x3U;
-    self->pwm_obj.swapInput = CY_TCPWM_INPUT_0;
-    self->pwm_obj.reloadInputMode = CYBSP_PWM_LED_CTRL_INPUT_DISABLED & 0x3U;
-    self->pwm_obj.reloadInput = CY_TCPWM_INPUT_0;
-    self->pwm_obj.startInputMode = CYBSP_PWM_LED_CTRL_INPUT_DISABLED & 0x3U;
-    self->pwm_obj.startInput = CY_TCPWM_INPUT_0;
-    self->pwm_obj.killInputMode = CYBSP_PWM_LED_CTRL_INPUT_DISABLED & 0x3U;
-    self->pwm_obj.killInput = CY_TCPWM_INPUT_0;
-    self->pwm_obj.countInputMode = CYBSP_PWM_LED_CTRL_INPUT_DISABLED & 0x3U;
-    self->pwm_obj.countInput = CY_TCPWM_INPUT_1;
-    self->pwm_obj.swapOverflowUnderflow = false;
-    self->pwm_obj.immediateKill = false;
-    self->pwm_obj.tapsEnabled = CY_TCPWM_INPUT_0;
-    self->pwm_obj.compare2 = CY_TCPWM_GRP_CNT_CC0_DEFAULT;
-    self->pwm_obj.compare3 = CY_TCPWM_GRP_CNT_CC0_BUFF_DEFAULT;
-    self->pwm_obj.enableCompare1Swap = false;
-    self->pwm_obj.compare0MatchUp = true;
-    self->pwm_obj.compare0MatchDown = false;
-    self->pwm_obj.compare1MatchUp = true;
-    self->pwm_obj.compare1MatchDown = false;
-    self->pwm_obj.kill1InputMode = CYBSP_PWM_LED_CTRL_INPUT_DISABLED & 0x3U;
-    self->pwm_obj.kill1Input = CY_TCPWM_INPUT_0;
-    self->pwm_obj.pwmOnDisable = CY_TCPWM_PWM_OUTPUT_HIGHZ;
-    self->pwm_obj.trigger0Event = CY_TCPWM_CNT_TRIGGER_ON_DISABLED;
-    self->pwm_obj.trigger1Event = CY_TCPWM_CNT_TRIGGER_ON_DISABLED;
-    self->pwm_obj.reloadLineSelect = false;
-    self->pwm_obj.line_out_sel = CY_TCPWM_OUTPUT_PWM_SIGNAL;
-    self->pwm_obj.linecompl_out_sel = CY_TCPWM_OUTPUT_INVERTED_PWM_SIGNAL;
-    self->pwm_obj.line_out_sel_buff = CY_TCPWM_OUTPUT_PWM_SIGNAL;
-    self->pwm_obj.linecompl_out_sel_buff = CY_TCPWM_OUTPUT_INVERTED_PWM_SIGNAL;
-    self->pwm_obj.deadTimeClocks_linecompl_out = 0U;
-
-    // Process the remaining parameters (skip dest at args[0]).
-    mp_map_t kw_args;
-    mp_map_init_fixed_table(&kw_args, n_kw, args + n_args);
-
-    // If allocation or init raises, free the counter and pool slot so they can be reused.
-    nlr_buf_t nl;
-    if (nlr_push(&nl) == 0) {
-        mp_machine_pwm_init_helper(self, n_args - 1, args + 1, &kw_args);
-        nlr_pop();
-    } else {
-        if (self->pclk_div != NULL) {
-            pclk_div_deinit(self->pclk_div);
-            self->pclk_div = NULL;
-            // Release the shared TCPWM0 slave
-            machine_tcpwm_slave_deinit();
-        }
-        machine_tcpwm_counter_free(self->counter_num, MP_OBJ_FROM_PTR(self));
-        pwm_pin_restore(self->pin);
-        pwm_obj_free(self);
-        nlr_jump(nl.ret_val);
+        nlr_jump(nlr.ret_val);
     }
 
     return MP_OBJ_FROM_PTR(self);
 }
 
-// Disable the TCPWM counter, restore the GPIO pin to Hi-Z, and free the instance slot.
-static void mp_machine_pwm_deinit(machine_pwm_obj_t *self) {
-    // Only touch the TCPWM0 block while if instance still holds the shared slave
-    if (self->pclk_div != NULL) {
-        Cy_TCPWM_PWM_Disable(TCPWM0, self->counter_num);
-    }
-    pwm_pin_restore(self->pin);
-    machine_tcpwm_counter_free(self->counter_num, MP_OBJ_FROM_PTR(self));
-    if (self->pclk_div != NULL) {
-        pclk_div_deinit(self->pclk_div);
-        self->pclk_div = NULL;
-        // Release the shared TCPWM0 slave
-        machine_tcpwm_slave_deinit();
-    }
-    pwm_obj_free(self);
-}
-
-// Return the current PWM output frequency in Hz.
+// Return the current PWM output frequency in Hz, 0 if not set.
 static mp_obj_t mp_machine_pwm_freq_get(machine_pwm_obj_t *self) {
     return MP_OBJ_NEW_SMALL_INT(self->frequency);
 }
 
-// Update the PWM output frequency; recalculates the period register.
 static void mp_machine_pwm_freq_set(machine_pwm_obj_t *self, mp_int_t freq) {
-    if (freq <= 0) {
-        mp_raise_ValueError(MP_ERROR_TEXT("PWM frequency must be greater than 0"));
-    }
-    if ((uint32_t)freq > PWM_TCPWM_CLK_HZ / 2) {
-        mp_raise_msg_varg(&mp_type_ValueError,
-            MP_ERROR_TEXT("PWM frequency must not exceed %lu Hz"), (unsigned long)(PWM_TCPWM_CLK_HZ / 2));
-    }
-    if (self->duty_type == DUTY_NS) {
-        pwm_duty_ns_assert(self->duty, (uint32_t)freq);
-    }
-
-    // set the frequency
-    self->frequency = (uint32_t)freq;
-
-    /* Apply frequency and duty cycle to the PWM config struct */
-    pwm_config(self);
-
-    // Reconfigure and restart the TCPWM counter with the new config.
-    pwm_restart(self);
+    machine_pwm_configure(self, mp_const_none, mp_obj_new_int(freq), mp_const_none, mp_const_none, mp_const_none);
 }
 
-// Return the current duty cycle as a 16-bit value (0-65535).
+// Return the current duty cycle as a 16-bit value (0-65535), 0 if not set.
 static mp_obj_t mp_machine_pwm_duty_get_u16(machine_pwm_obj_t *self) {
     if (self->duty_type == DUTY_U16) {
         return MP_OBJ_NEW_SMALL_INT(self->duty);
     }
-    // Convert stored duty_ns to u16
-    return MP_OBJ_NEW_SMALL_INT(pwm_duty_cycle_ns_to_u16(self->duty, self->frequency));
+    if (self->duty_type == DUTY_NS && self->frequency != 0) {
+        return MP_OBJ_NEW_SMALL_INT(pwm_duty_cycle_ns_to_u16(self->duty, self->frequency));
+    }
+    return MP_OBJ_NEW_SMALL_INT(0);
 }
 
-// Set the duty cycle from a 16-bit value (0-65535).
 static void mp_machine_pwm_duty_set_u16(machine_pwm_obj_t *self, mp_int_t duty_u16) {
-    self->duty = duty_u16 > 65535 ? 65535 : duty_u16;
-    self->duty_type = DUTY_U16;
-
-    pwm_config(self);
-    pwm_restart(self);
+    machine_pwm_configure(self, mp_const_none, mp_const_none, mp_obj_new_int(duty_u16), mp_const_none, mp_const_none);
 }
 
-// Return the current on-time duty cycle in nanoseconds.
+// Return the current on-time duty cycle in nanoseconds, 0 if not set.
 static mp_obj_t mp_machine_pwm_duty_get_ns(machine_pwm_obj_t *self) {
     if (self->duty_type == DUTY_NS) {
         return MP_OBJ_NEW_SMALL_INT(self->duty);
     }
-    // Convert stored duty_u16 to nanoseconds
-    return MP_OBJ_NEW_SMALL_INT(pwm_duty_cycle_u16_to_ns(self->duty, self->frequency));
+    if (self->duty_type == DUTY_U16 && self->frequency != 0) {
+        return MP_OBJ_NEW_SMALL_INT(pwm_duty_cycle_u16_to_ns(self->duty, self->frequency));
+    }
+    return MP_OBJ_NEW_SMALL_INT(0);
 }
 
-// Set the duty cycle as an on-time in nanoseconds.
 static void mp_machine_pwm_duty_set_ns(machine_pwm_obj_t *self, mp_int_t duty_ns) {
-    pwm_duty_ns_assert(duty_ns, self->frequency);
+    machine_pwm_configure(self, mp_const_none, mp_const_none, mp_const_none, mp_obj_new_int(duty_ns), mp_const_none);
+}
 
-    self->duty = duty_ns;
-    self->duty_type = DUTY_NS;
-
-    pwm_config(self);
-    pwm_restart(self);
+// Module-level lifecycle called from machine_deinit()
+void machine_pwm_deinit_all(void) {
+    for (uint8_t i = 0; i < TCPWM_NUM_ENTRIES; i++) {
+        machine_pwm_obj_t *self = MP_STATE_PORT(machine_pwm_obj[i]);
+        if (self != NULL) {
+            mp_machine_pwm_deinit(self);
+        }
+    }
 }

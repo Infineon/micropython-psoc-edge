@@ -121,6 +121,7 @@ void machine_deinit(void) {
     machine_ipc_deinit_all();
     machine_counter_deinit_all();
     machine_timer_deinit_all();
+    machine_pwm_deinit_all();
     machine_wdt_deinit();
 }
 
