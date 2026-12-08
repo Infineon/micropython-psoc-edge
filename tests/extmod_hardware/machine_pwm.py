@@ -39,6 +39,9 @@ elif "esp8266" in sys.platform:
     pwm_freq_limit = 1_000
     duty_margin_per_thousand = 3
     timing_margin_us = 50
+elif "psoc-edge" in sys.platform:
+    # time_pulse_us cannot reliably capture the short pulses above 1 kHz.
+    pwm_freq_limit = 1_000
 
 
 # Test a specific frequency and duty cycle.
