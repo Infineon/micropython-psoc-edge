@@ -175,9 +175,11 @@ static void pwm_config_defaults(cy_stc_tcpwm_pwm_config_t *cfg) {
 
 // Compute period and compare register values from the stored frequency/duty and write to the PDL config struct.
 static void pwm_apply_config(machine_pwm_obj_t *self) {
+    // The counter counts 0 to the period register (inclusive), so the register is period - 1.
+    // A compare value of period never matches, which gives a constant output at 100 % duty.
     uint32_t period = PWM_TCPWM_CLK_HZ / self->frequency;
-    self->pwm_cfg.period0 = period;
-    self->pwm_cfg.period1 = period;
+    self->pwm_cfg.period0 = period - 1U;
+    self->pwm_cfg.period1 = period - 1U;
 
     int duty_u16 = (self->duty_type == DUTY_U16)
         ? (int)self->duty
