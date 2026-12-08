@@ -7,3 +7,6 @@ uart_loopback_kwargs = {"tx": "P17_1", "rx": "P17_0"}
 i2c_loopback_controller_kwargs = {"scl": "P17_2", "sda": "P17_3"}
 i2c_loopback_target_args = (5,)  # on pins P17_0/P17_1
 i2c_loopback_target_kwargs = {}
+
+# PWM output P16_1 wired to input P16_0.
+pwm_loopback_pins = [("P16_1", "P16_0")]
