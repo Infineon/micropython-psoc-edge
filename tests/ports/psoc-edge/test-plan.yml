@@ -86,7 +86,9 @@
 
 - name: pwm
   test: 
-    script: ports/psoc-edge/board_ext_hw/single/pwm.py
+    script:
+      - ports/psoc-edge/board_ext_hw/single/pwm.py
+      - extmod_hardware/machine_pwm.py
     device: 
       - board: KIT_PSE84_AI
         features:
