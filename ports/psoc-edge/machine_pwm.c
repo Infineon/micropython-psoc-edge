@@ -45,15 +45,12 @@ typedef enum {
 typedef struct _machine_pwm_obj_t {
     mp_obj_base_t base;
     uint8_t id;                             /**< 0..31, same TCPWM0 counter ids as Timer and Counter */
-    bool active;                            /**< Output running and routed to the pin */
     bool invert;                            /**< If true, inverts the PWM output signal polarity */
     duty_type_t duty_type;                  /**< DUTY_U16, DUTY_NS, or DUTY_NOT_SET */
     mp_int_t duty;                          /**< 0-65535 if DUTY_U16, nanoseconds if DUTY_NS */
     uint32_t frequency;                     /**< PWM output frequency in Hz, 0 if not set */
     tcpwm_obj_t *tcpwm;                     /**< Claimed TCPWM0 counter, NULL after deinit() */
     mp_hal_pin_obj_t pin;                   /**< Output pin, NULL until resolved by init() */
-    const machine_pin_af_obj_t *pin_af;     /**< TCPWM LINE alternate function of the pin for this counter */
-    cy_stc_tcpwm_pwm_config_t pwm_cfg;      /**< PDL PWM configuration struct */
 } machine_pwm_obj_t;
 
 // Sentinel value meaning "no trigger"; masked with 0x3U when assigned to 2-bit inputMode fields.
@@ -119,13 +116,6 @@ static void pwm_duty_ns_assert(mp_int_t duty_ns, uint32_t freq) {
     }
 }
 
-// Restore the GPIO pin to plain GPIO mode (Hi-Z, no peripheral routing)
-static void pwm_pin_restore(mp_hal_pin_obj_t pin) {
-    GPIO_PRT_Type *port = Cy_GPIO_PortToAddr(pin->port);
-    Cy_GPIO_SetHSIOM(port, pin->pin, HSIOM_SEL_GPIO);
-    Cy_GPIO_SetDrivemode(port, pin->pin, CY_GPIO_DM_HIGHZ);
-}
-
 // Default PDL PWM configuration. Period, compare and polarity are set by pwm_apply_config().
 static void pwm_config_defaults(cy_stc_tcpwm_pwm_config_t *cfg) {
     *cfg = (cy_stc_tcpwm_pwm_config_t) {
@@ -174,20 +164,25 @@ static void pwm_config_defaults(cy_stc_tcpwm_pwm_config_t *cfg) {
 }
 
 // Compute period and compare register values from the stored frequency/duty and write to the PDL config struct.
-static void pwm_apply_config(machine_pwm_obj_t *self) {
+static void pwm_apply_config(const machine_pwm_obj_t *self, cy_stc_tcpwm_pwm_config_t *cfg) {
     // The counter counts 0 to the period register (inclusive), so the register is period - 1.
     // A compare value of period never matches, which gives a constant output at 100 % duty.
     uint32_t period = PWM_TCPWM_CLK_HZ / self->frequency;
-    self->pwm_cfg.period0 = period - 1U;
-    self->pwm_cfg.period1 = period - 1U;
+    cfg->period0 = period - 1U;
+    cfg->period1 = period - 1U;
 
     int duty_u16 = (self->duty_type == DUTY_U16)
         ? (int)self->duty
         : pwm_duty_cycle_ns_to_u16(self->duty, self->frequency);
-    self->pwm_cfg.compare0 = pwm_duty_cycle_u16_to_compare(duty_u16, period);
-    self->pwm_cfg.compare1 = pwm_duty_cycle_u16_to_compare(duty_u16, period);
+    cfg->compare0 = pwm_duty_cycle_u16_to_compare(duty_u16, period);
+    cfg->compare1 = pwm_duty_cycle_u16_to_compare(duty_u16, period);
 
-    self->pwm_cfg.invertPWMOut = self->invert;
+    cfg->invertPWMOut = self->invert;
+}
+
+// The output runs once both a frequency and a duty are set.
+static bool machine_pwm_is_set(const machine_pwm_obj_t *self) {
+    return self->frequency != 0 && self->duty_type != DUTY_NOT_SET;
 }
 
 // Claims the TCPWM0 counter and the id slot for this object. Safe to call
@@ -199,12 +194,10 @@ static void machine_pwm_claim(machine_pwm_obj_t *self) {
     MP_STATE_PORT(machine_pwm_obj[self->id]) = self;
 }
 
-// Stops the output and restores the pin to GPIO.
+// Stops the output. Disabling the counter is safe even if it was never started.
 static void machine_pwm_stop(machine_pwm_obj_t *self) {
-    if (self->active) {
+    if (self->tcpwm != NULL) {
         Cy_TCPWM_PWM_Disable(self->tcpwm->tcpwm, self->tcpwm->cnt);
-        pwm_pin_restore(self->pin);
-        self->active = false;
     }
 }
 
@@ -214,9 +207,11 @@ static void machine_pwm_start(machine_pwm_obj_t *self) {
     uint32_t cnt = self->tcpwm->cnt;
     tcpwm_clock_init(self->tcpwm, PWM_TCPWM_CLK_HZ);
 
-    pwm_apply_config(self);
+    cy_stc_tcpwm_pwm_config_t cfg;
+    pwm_config_defaults(&cfg);
+    pwm_apply_config(self, &cfg);
     Cy_TCPWM_PWM_Disable(base, cnt);
-    cy_en_tcpwm_status_t rslt = Cy_TCPWM_PWM_Init(base, cnt, &self->pwm_cfg);
+    cy_en_tcpwm_status_t rslt = Cy_TCPWM_PWM_Init(base, cnt, &cfg);
     if (rslt != CY_TCPWM_SUCCESS) {
         mp_raise_msg_varg(&mp_type_ValueError,
             MP_ERROR_TEXT("PWM(%u) init failed (PDL error 0x%lx)"),
@@ -224,44 +219,28 @@ static void machine_pwm_start(machine_pwm_obj_t *self) {
     }
     Cy_TCPWM_PWM_Enable(base, cnt);
     Cy_TCPWM_TriggerReloadOrIndex_Single(base, cnt);
-
-    if (!self->active) {
-        // Route the pin last, so that it never drives without a running counter.
-        mp_hal_pin_af_config_t pin_cfg = {
-            .pin = self->pin,
-            .signal = MACHINE_PIN_AF_SIGNAL_TCPWM_LINE,
-            .cy_drive_mode = CY_GPIO_DM_STRONG_IN_OFF,
-            .init_value = 0,
-            .af = self->pin_af,
-        };
-        mp_hal_periph_pins_af_init(&pin_cfg, 1);
-        self->active = true;
-    }
 }
 
 // Validates the given settings (None if not given) before changing the object,
 // so a failed call leaves a running output untouched. Settings not given keep
 // their current value. The output starts once both freq and a duty are set.
-static void machine_pwm_configure(machine_pwm_obj_t *self, mp_obj_t pin_in, mp_obj_t freq_in,
+// dest_pin is the pin given as the constructor's dest, or None.
+static void machine_pwm_configure(machine_pwm_obj_t *self, mp_obj_t dest_pin, mp_obj_t freq_in,
     mp_obj_t duty_u16_in, mp_obj_t duty_ns_in, mp_obj_t invert_in) {
 
-    /* -- Output pin: a given pin, or the counter's pin if none is set yet -- */
-    mp_hal_pin_obj_t pin = self->pin;
-    const machine_pin_af_obj_t *pin_af = self->pin_af;
-    if (pin_in != mp_const_none || pin == NULL) {
-        uint16_t cnt = tcpwm_get_counter(self->id);
-        if (pin_in == mp_const_none && machine_pin_get_af_pin(cnt, MACHINE_PIN_AF_SIGNAL_TCPWM_LINE) == NULL) {
-            mp_raise_msg_varg(&mp_type_ValueError, MP_ERROR_TEXT("PWM(%u) has no output pin"), (unsigned)self->id);
-        }
-        mp_hal_pin_af_config_t pin_cfg = MP_HAL_PIN_AF_CONF_INIT_GPIO_SIGNAL(CY_GPIO_DM_STRONG_IN_OFF, 0, MACHINE_PIN_AF_SIGNAL_TCPWM_LINE);
-        mp_hal_periph_pins_af_resolve(&pin_cfg, 1, MACHINE_PIN_AF_FN_TCPWM, cnt, &pin_in);
-        pin = pin_cfg.pin;
-        pin_af = pin_cfg.af;
-        machine_pwm_obj_t *other = machine_pwm_find_by_pin(pin);
-        if (other != NULL && other != self) {
-            mp_raise_msg_varg(&mp_type_ValueError,
-                MP_ERROR_TEXT("Pin %q is already used by PWM(%u)"), pin->name, (unsigned)other->id);
-        }
+    /* -- Output pin: the current pin, else the dest pin, else the counter's first pin -- */
+    mp_obj_t pin_in = (self->pin != NULL) ? MP_OBJ_FROM_PTR(self->pin) : dest_pin;
+    uint16_t cnt = tcpwm_get_counter(self->id);
+    if (pin_in == mp_const_none && machine_pin_get_af_pin(cnt, MACHINE_PIN_AF_SIGNAL_TCPWM_LINE) == NULL) {
+        mp_raise_msg_varg(&mp_type_ValueError, MP_ERROR_TEXT("PWM(%u) has no output pin"), (unsigned)self->id);
+    }
+    mp_hal_pin_af_config_t pin_cfg = MP_HAL_PIN_AF_CONF_INIT_GPIO_SIGNAL(CY_GPIO_DM_STRONG_IN_OFF, 0, MACHINE_PIN_AF_SIGNAL_TCPWM_LINE);
+    mp_hal_periph_pins_af_resolve(&pin_cfg, 1, MACHINE_PIN_AF_FN_TCPWM, cnt, &pin_in);
+    mp_hal_pin_obj_t pin = pin_cfg.pin;
+    machine_pwm_obj_t *other = machine_pwm_find_by_pin(pin);
+    if (other != NULL && other != self) {
+        mp_raise_msg_varg(&mp_type_ValueError,
+            MP_ERROR_TEXT("Pin %q is already used by PWM(%u)"), pin->name, (unsigned)other->id);
     }
 
     /* -- Frequency -- */
@@ -317,17 +296,13 @@ static void machine_pwm_configure(machine_pwm_obj_t *self, mp_obj_t pin_in, mp_o
 
     nlr_buf_t nlr;
     if (nlr_push(&nlr) == 0) {
-        if (pin != self->pin) {
-            // Release the previous pin before routing the new one.
-            machine_pwm_stop(self);
-        }
         self->pin = pin;
-        self->pin_af = pin_af;
         self->frequency = freq;
         self->duty_type = duty_type;
         self->duty = duty;
         self->invert = invert;
-        if (freq != 0 && duty_type != DUTY_NOT_SET) {
+        if (machine_pwm_is_set(self)) {
+            mp_hal_periph_pins_af_init(&pin_cfg, 1);
             machine_pwm_start(self);
         }
         nlr_pop();
@@ -342,9 +317,8 @@ static void machine_pwm_configure(machine_pwm_obj_t *self, mp_obj_t pin_in, mp_o
 static void machine_pwm_init_args(machine_pwm_obj_t *self, mp_obj_t dest_pin,
     size_t n_args, const mp_obj_t *pos_args, mp_map_t *kw_args) {
 
-    enum { ARG_pin, ARG_freq, ARG_duty_u16, ARG_duty_ns, ARG_invert };
+    enum { ARG_freq, ARG_duty_u16, ARG_duty_ns, ARG_invert };
     static const mp_arg_t allowed_args[] = {
-        { MP_QSTR_pin,      MP_ARG_KW_ONLY | MP_ARG_OBJ, {.u_rom_obj = MP_ROM_NONE} },
         { MP_QSTR_freq,     MP_ARG_KW_ONLY | MP_ARG_OBJ, {.u_rom_obj = MP_ROM_NONE} },
         { MP_QSTR_duty_u16, MP_ARG_KW_ONLY | MP_ARG_OBJ, {.u_rom_obj = MP_ROM_NONE} },
         { MP_QSTR_duty_ns,  MP_ARG_KW_ONLY | MP_ARG_OBJ, {.u_rom_obj = MP_ROM_NONE} },
@@ -354,19 +328,11 @@ static void machine_pwm_init_args(machine_pwm_obj_t *self, mp_obj_t dest_pin,
     mp_arg_val_t args[MP_ARRAY_SIZE(allowed_args)];
     mp_arg_parse_all(n_args, pos_args, kw_args, MP_ARRAY_SIZE(allowed_args), allowed_args, args);
 
-    mp_obj_t pin = args[ARG_pin].u_obj;
-    if (dest_pin != mp_const_none) {
-        if (pin != mp_const_none) {
-            mp_raise_TypeError(MP_ERROR_TEXT("PWM pin given twice"));
-        }
-        pin = dest_pin;
-    }
-
-    machine_pwm_configure(self, pin, args[ARG_freq].u_obj, args[ARG_duty_u16].u_obj,
+    machine_pwm_configure(self, dest_pin, args[ARG_freq].u_obj, args[ARG_duty_u16].u_obj,
         args[ARG_duty_ns].u_obj, args[ARG_invert].u_obj);
 }
 
-// PWM.init(*, pin, freq, duty_u16, duty_ns, invert)
+// PWM.init(*, freq, duty_u16, duty_ns, invert)
 static void mp_machine_pwm_init_helper(machine_pwm_obj_t *self, size_t n_args, const mp_obj_t *pos_args, mp_map_t *kw_args) {
     machine_pwm_init_args(self, mp_const_none, n_args, pos_args, kw_args);
 }
@@ -376,7 +342,7 @@ static void mp_machine_pwm_print(const mp_print_t *print, mp_obj_t self_in, mp_p
     machine_pwm_obj_t *self = MP_OBJ_TO_PTR(self_in);
     if (self->pin == NULL) {
         mp_printf(print, "PWM(id=%u)", (unsigned)self->id);
-    } else if (!self->active) {
+    } else if (!machine_pwm_is_set(self)) {
         mp_printf(print, "PWM(id=%u, pin=%q)", (unsigned)self->id, self->pin->name);
     } else {
         mp_printf(print, "PWM(id=%u, pin=%q, freq=%u, duty=%.2f%%)",
@@ -387,10 +353,15 @@ static void mp_machine_pwm_print(const mp_print_t *print, mp_obj_t self_in, mp_p
     }
 }
 
-// PWM.deinit(): stops the output and releases the counter. The pin is kept for a later init().
+// PWM.deinit(): stops the output, disconnects the pin and releases the counter.
+// The pin is kept for a later init().
 static void mp_machine_pwm_deinit(machine_pwm_obj_t *self) {
     machine_pwm_stop(self);
     if (self->tcpwm != NULL) {
+        // The pin stays routed to the counter, so another user of the counter would drive it too.
+        if (self->pin != NULL) {
+            mp_hal_pin_input(self->pin);
+        }
         tcpwm_obj_free(self->tcpwm);
         self->tcpwm = NULL;
     }
@@ -404,7 +375,7 @@ static void mp_machine_pwm_deinit(machine_pwm_obj_t *self) {
     }
 }
 
-// PWM(dest, *, pin, freq, duty_u16, duty_ns, invert)
+// PWM(dest, *, freq, duty_u16, duty_ns, invert)
 // dest is either the id (0-31) or the output pin. The constructor sets the
 // identity, everything else is delegated to init. Constructing an id or pin
 // already in use returns that same object.
@@ -429,15 +400,12 @@ static mp_obj_t mp_machine_pwm_make_new(const mp_obj_type_t *type, size_t n_args
     if (is_new_obj) {
         self = mp_obj_malloc(machine_pwm_obj_t, &machine_pwm_type);
         self->id = (uint8_t)id;
-        self->active = false;
         self->invert = false;
         self->duty_type = DUTY_NOT_SET;
         self->duty = 0;
         self->frequency = 0;
         self->tcpwm = NULL;
         self->pin = NULL;
-        self->pin_af = NULL;
-        pwm_config_defaults(&self->pwm_cfg);
     }
 
     nlr_buf_t nlr;
