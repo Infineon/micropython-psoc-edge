@@ -909,16 +909,6 @@ Pulse Width Modulation (PWM) signal output on the PSOC™ Edge. See :ref:`machin
     ``Timer`` and ``Counter``: 32-bit ids ``0`` to ``7`` and 16-bit ids ``8`` to ``31``. Using an ``id`` whose
     counter is already used by a ``Timer`` or ``Counter`` raises a ``ValueError``.
 
-    The output pins on this board are **P16_1** to **P16_7** (7 pins). Each pin can be driven by two counters:
-
-    ======  =====  =====  =====  =====  =====  =====  =====
-    Pin     P16_1  P16_2  P16_3  P16_4  P16_5  P16_6  P16_7
-    ``id``  1, 9   2, 10  3, 11  4, 12  5, 13  6, 30  7, 31
-    ======  =====  =====  =====  =====  =====  =====  =====
-
-    Give the output pin, either as ``dest`` or as ``pin`` together with the ``id``. With an ``id`` alone,
-    the output pin is the first pin of the counter in the pin table, which may not be one of these pins.
-
 .. note::
 
     The base clock driving all counters is **1 MHz** (derived from the 100 MHz PCLK via a shared 16-bit divider). 
@@ -934,22 +924,21 @@ A PWM object can be created and started using::
 Constructor
 ^^^^^^^^^^^^
 
-.. class:: PWM(dest, *, pin, freq, duty_u16, duty_ns, invert=False)
+.. class:: PWM(dest, *, freq, duty_u16, duty_ns, invert=False)
 
       - ``dest`` — either the ``id`` or the output pin. An integer is a TCPWM0 counter ``id``, not a GPIO number.
         A pin is given as a string label (``"P16_1"``), a ``Pin.cpu.<pin>`` object, or a ``Pin.board.<pin>`` object.
 
-        - With an ``id``, the output pin is the first available output pin of the counter, unless ``pin`` is given.
+        - With an ``id``, the output pin is the first available output pin of the counter.
         - With a pin, the ``id`` is the first free counter that can drive the pin.
 
-      - ``pin`` — the output pin, only together with an ``id``. It must be an output pin of that counter.
       - ``freq``, ``duty_u16`` and ``duty_ns`` are optional. The output starts once both a frequency and a duty
         are set, from the constructor, ``init()``, ``freq()``, ``duty_u16()`` or ``duty_ns()``.
       - ``duty_ns`` must not exceed the period (``1 000 000 000 / freq`` ns).
 
     Constructing ``PWM`` for an ``id`` or pin already in use returns that same object, and additional
-    arguments reconfigure it. ``init()`` keeps the current value of the arguments not given, ``init(pin=...)``
-    moves the output to another output pin of the same counter, and ``init()`` can be called again after ``deinit()``.
+    arguments reconfigure it. ``init()`` keeps the current value of the arguments not given, and can be
+    called again after ``deinit()``.
 
 Complete example
 ^^^^^^^^^^^^^^^^
@@ -978,8 +967,8 @@ Complete example
     # Reconfigure; arguments not given keep their current value
     pwm.init(freq=500, duty_u16=16383)   # 500 Hz, 25 %
 
-    # The same output, selected by id and pin
-    pwm = PWM(1, pin="P16_1")      # returns the live object above
+    # The same output, selected by its id
+    pwm = PWM(1)                   # returns the live object above
 
     # Stop and release the pin
     pwm.deinit()
