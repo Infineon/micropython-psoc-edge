@@ -295,6 +295,15 @@ pwm.deinit()
 #### id/pin and init() lifecycle ####
 
 
+# Number of levels seen on the input pin in 50 ms: 1 if static, 2 if toggling.
+def input_levels():
+    levels = set()
+    t = time.ticks_ms()
+    while time.ticks_diff(time.ticks_ms(), t) < 50:
+        levels.add(input_pin.value())
+    return len(levels)
+
+
 def test_pwm_lifecycle():
     # The pin alone claims a counter (P16_1: counter 1 -> id 1), output starts with freq and duty.
     p = PWM(pwm_pin)
@@ -314,13 +323,14 @@ def test_pwm_lifecycle():
         print("failed_init:", e)
     print("failed_init_keeps:", p)
     p.deinit()
-    # The id and the pin must match: id 9 is counter 257, which is on P16_1.
-    try:
-        PWM(2, pin=pwm_pin)
-    except ValueError as e:
-        print("id_pin_mismatch:", e)
-    p = PWM(9, pin=pwm_pin, freq=100, duty_u16=32767)
-    print("id_and_pin:", p)
+    # deinit() disconnects the pin: id 1 on P16_1, then id 1 on its first pin P14_6.
+    PWM(pwm_pin, freq=100, duty_u16=32767).deinit()
+    p = PWM(1, freq=100, duty_u16=32767)
+    print("deinit_disconnects:", p, input_levels())
+    p.deinit()
+    # The id alone uses the first output pin of the counter: id 9 is counter 257, on P16_1.
+    p = PWM(9, freq=100, duty_u16=32767)
+    print("id_only:", p)
     p.deinit()
     # A running PWM without a Python reference survives garbage collection.
     PWM(pwm_pin, freq=100, duty_u16=32767)
