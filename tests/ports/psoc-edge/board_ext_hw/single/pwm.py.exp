@@ -57,8 +57,8 @@ Exp dc(%) matches calc dc(%)!
 init_keeps_duty: 16383
 failed_init: PWM frequency must be greater than 0
 failed_init_keeps: PWM(id=1, pin=P16_1, freq=50, duty=25.00%)
-id_pin_mismatch: the id does not match the discovered id from the provided pins.
-id_and_pin: PWM(id=9, pin=P16_1, freq=100, duty=50.00%)
+deinit_disconnects: PWM(id=1, pin=P14_6, freq=100, duty=50.00%) 1
+id_only: PWM(id=9, pin=P16_1, freq=100, duty=50.00%)
 Expected freq matches calc freq! 
  freq: 100
 Exp dc(%) matches calc dc(%)! 
