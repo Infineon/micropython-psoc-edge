@@ -1,0 +1,21 @@
+ValueError
+ValueError
+ValueError
+ValueError
+ValueError
+ValueError
+ValueError
+ValueError
+Display(800, 480, stride=832)
+800 480 832
+OSError 16
+798720 798720 0 0
+ValueError
+0 90
+ValueError
+ValueError
+Display(deinit)
+OSError 19
+OSError 19
+OSError 19
+Display(640, 480, stride=704) 675840 0
