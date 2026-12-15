@@ -62,6 +62,7 @@
 
 // port-specific includes
 #include "modmachine.h"
+#include "modpsocedge.h"
 #include "mphalport.h"
 
 #if MICROPY_PY_FREERTOS
@@ -246,6 +247,10 @@ soft_reset_exit:
 
     // Hook for resetting anything right at the end of a soft reset command.
     MICROPY_BOARD_END_SOFT_RESET();
+
+    #if MICROPY_PY_PSOC_EDGE_DISPLAY
+    psoc_edge_display_deinit();
+    #endif
 
     #if MICROPY_ENABLE_GC
     gc_sweep_all();

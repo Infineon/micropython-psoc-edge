@@ -55,6 +55,10 @@
 // Program page size: Fixed by flash chip hardware (minimum writable unit). Matches LittleFS write_size.
 #define EXT_FLASH_PAGE_SIZE         (0x200) /** 512 Bytes */
 
+// Display framebuffer size in bytes, two of which are reserved in gfx_mem.
+// Fits an 832x480 RGB565 frame (e.g. an 800x480 DSI panel at 64-pixel stride).
+#define MICROPY_HW_DISPLAY_FB_BYTES (832 * 480 * 2)
+
 // REPL UART configuration
 #define MICROPYTHON_REPL_UART_RX_PIN   (pin_P6_5)
 #define MICROPYTHON_REPL_UART_TX_PIN   (pin_P6_7)

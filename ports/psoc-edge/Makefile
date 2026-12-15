@@ -467,6 +467,39 @@ PSE_LIB_SRC_C += $(addprefix $(PSE_LIB_TOP_DIR)/, \
 	)
 endif
 
+ifeq ($(MICROPY_PY_PSOC_EDGE_DISPLAY),1)
+GFXSS_DIR = mtb-dsl-pse8xxgp/pdl/drivers/third_party/COMPONENT_GFXSS
+DCNANO_DIR = $(GFXSS_DIR)/vsi/dcnano8000
+
+INC += $(addprefix -I$(PSE_LIB_DIR)/,\
+	$(GFXSS_DIR) \
+	$(GFXSS_DIR)/vsi/gcnano/inc \
+	$(DCNANO_DIR)/include \
+	$(DCNANO_DIR)/DCUser \
+	$(DCNANO_DIR)/DCUser/rtos \
+	$(DCNANO_DIR)/DCKernel \
+	$(DCNANO_DIR)/DCKernel/rtos \
+	$(DCNANO_DIR)/DCKernel/hardware/8000Nano \
+	)
+
+PSE_LIB_SRC_C += $(addprefix $(PSE_LIB_TOP_DIR)/, \
+	mtb-dsl-pse8xxgp/pdl/drivers/source/cy_mipidsi.c \
+	$(GFXSS_DIR)/cy_graphics.c \
+	$(DCNANO_DIR)/DCKernel/dc_layer_feature.c \
+	$(DCNANO_DIR)/DCKernel/hardware/8000Nano/viv_dc_hardware.c \
+	$(DCNANO_DIR)/DCKernel/rtos/viv_dc_platform.c \
+	$(DCNANO_DIR)/DCKernel/viv_dc_core.c \
+	$(DCNANO_DIR)/DCKernel/viv_dc_database.c \
+	$(DCNANO_DIR)/DCKernel/viv_dc_lcd.c \
+	$(DCNANO_DIR)/DCKernel/viv_dc_shell.c \
+	$(DCNANO_DIR)/DCUser/rtos/viv_dc_interface.c \
+	$(DCNANO_DIR)/DCUser/rtos/viv_dc_os.c \
+	$(DCNANO_DIR)/DCUser/viv_dc_setting.c \
+	$(DCNANO_DIR)/DCUser/viv_dc_tools.c \
+	$(DCNANO_DIR)/DCUser/viv_dc_util.c \
+	)
+endif
+
 PSE_SRC_ASM = $(PSE_LIB_TOP_DIR)/mtb-dsl-pse8xxgp/pdl/drivers/source/TOOLCHAIN_GCC_ARM/cy_syslib_ext.S \
 
 PSE_SRC_O = secboot/nsc_veneer.o
@@ -501,6 +534,10 @@ endif
 
 ifeq ($(MICROPY_PY_EXT_FLASH),1)
 CFLAGS += -DMICROPY_ENABLE_EXT_QSPI_FLASH=1
+endif
+
+ifeq ($(MICROPY_PY_PSOC_EDGE_DISPLAY),1)
+CFLAGS += -DMICROPY_PY_PSOC_EDGE_DISPLAY=1 -DCOMPONENT_GFXSS
 endif
 
 ifeq ($(MICROPY_PY_NETWORK_IFX_WCM),1)
@@ -599,6 +636,10 @@ MOD_SRC_C += \
 
 ifeq ($(MICROPY_PY_EXT_FLASH),1)
 MOD_SRC_C += psoc_edge_qspi_flash.c 
+endif
+
+ifeq ($(MICROPY_PY_PSOC_EDGE_DISPLAY),1)
+MOD_SRC_C += psoc_edge_display.c
 endif
 
 ifeq ($(MICROPY_PY_NETWORK_IFX_WCM),1)
