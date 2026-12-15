@@ -131,6 +131,11 @@
 extern void machine_deinit();
 #define MICROPY_PORT_DEINIT_FUNC machine_deinit()
 
+// Hook for user C modules, called on soft reset before the GC heap is swept.
+#ifndef MICROPY_BOARD_END_SOFT_RESET
+#define MICROPY_BOARD_END_SOFT_RESET()
+#endif
+
 #define MICROPY_PY_MACHINE_PULSE                (1)
 
 #define MICROPY_PY_SSL_DTLS                     (0)

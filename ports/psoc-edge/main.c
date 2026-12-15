@@ -244,6 +244,9 @@ soft_reset_exit:
     network_deinit();
     #endif
 
+    // Hook for resetting anything right at the end of a soft reset command.
+    MICROPY_BOARD_END_SOFT_RESET();
+
     #if MICROPY_ENABLE_GC
     gc_sweep_all();
     #endif
