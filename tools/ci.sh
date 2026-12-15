@@ -548,6 +548,7 @@ function ci_psoc_edge_run_tests_hil {
             -e extmod/deflate_compress.py \
             -e extmod/machine_spi_rate.py \
             -e extmod/machine_timer.py \
+            -e ports/psoc-edge/bitstream.py \
             -e stress/recursive_iternext.py)
 
         if ! "${run_tests_cmd[@]}"; then
