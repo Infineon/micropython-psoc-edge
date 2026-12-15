@@ -866,6 +866,117 @@ Constants
    for initialising the PDM_PCM ``bits`` to 32
 
 
+Display (MIPI DSI)
+------------------
+
+The ``psoc_edge.Display`` class drives a MIPI DSI video-mode panel through the
+graphics subsystem. It sets up the display controller and the DSI link, and
+scans out one of two framebuffers reserved in graphics memory. Panel-specific
+setup, such as backlight, panel registers or touch, is left to a Python driver.
+
+.. warning::
+    This is not part of the core MicroPython libraries. It is only available
+    on boards built with ``MICROPY_PY_PSOC_EDGE_DISPLAY=1`` (KIT_PSE84_AI by
+    default). Only RGB565 pixels and video mode without DCS commands are
+    supported.
+
+Example for an 800x480 panel on a single DSI lane::
+
+    import framebuf
+    import psoc_edge
+
+    disp = psoc_edge.Display(
+        800,
+        480,
+        hsync_front_porch=210,
+        hsync_back_porch=20,
+        hsync_pulse_width=10,
+        vsync_front_porch=20,
+        vsync_back_porch=20,
+        vsync_pulse_width=5,
+        pixel_clock=33_768_000,
+        lanes=1,
+        lane_rate=810_000_000,
+    )
+    buf = disp.buffer(1)
+    fb = framebuf.FrameBuffer(buf, disp.width, disp.height, framebuf.RGB565, disp.stride)
+    fb.fill(0x001F)
+    disp.show(buf)  # page flip at the next vertical sync
+
+Constructor
+^^^^^^^^^^^
+
+.. class:: psoc_edge.Display(width, height, *, hsync_front_porch, hsync_back_porch, hsync_pulse_width, vsync_front_porch, vsync_back_porch, vsync_pulse_width, pixel_clock, lanes, lane_rate, stride=None, format=Display.RGB565)
+
+   Initialise the display and return the display object. Only one display can
+   be active at a time; constructing a second one raises ``OSError(EBUSY)``.
+   Both framebuffers are cleared to black and buffer 0 is shown.
+
+     - ``width`` and ``height`` are the visible size in pixels.
+     - ``hsync_*`` and ``vsync_*`` are the horizontal (in pixels) and vertical
+       (in lines) porches and sync pulse widths of the panel.
+     - ``pixel_clock`` is the pixel clock in Hz.
+     - ``lanes`` is the number of DSI data lanes, 1 or 2.
+     - ``lane_rate`` is the bit rate per DSI lane in bit/s.
+     - ``stride`` is the framebuffer line length in pixels. It must be at least
+       ``width`` and a multiple of 64, as the display controller reads lines in
+       128-byte bursts. Defaults to ``width`` rounded up to a multiple of 64.
+     - ``format`` is the pixel format; only ``Display.RGB565`` is supported.
+
+   The display controller has no separate memory pitch, so each line sent over
+   DSI is ``stride`` pixels long. A panel narrower than the stride shows the
+   first ``width`` pixels of each line, and the horizontal timing must be
+   valid for a line of ``stride`` pixels.
+
+   A frame of ``stride * height * 2`` bytes must fit into the board's
+   framebuffer size, ``MICROPY_HW_DISPLAY_FB_BYTES`` (832 x 480 x 2 bytes on
+   KIT_PSE84_AI); larger frames raise ``ValueError``.
+
+Methods
+^^^^^^^
+
+.. method:: Display.buffer(index)
+
+   Return a writable ``memoryview`` of framebuffer ``index`` (0 or 1), of
+   ``stride * height * 2`` bytes. The memory is statically allocated outside
+   the heap and read directly by the display controller.
+
+.. method:: Display.show(buf, *, wait=True)
+
+   Scan out ``buf``, which must be a buffer returned by ``Display.buffer()``;
+   other buffers raise ``ValueError``. Nothing is copied: the new address
+   takes effect at the next vertical sync. With ``wait=True`` the call returns
+   once that frame has started, so the previously shown buffer can be drawn
+   into. ``show(None)`` disables the layer and blanks the panel; the next
+   ``show(buf)`` enables it again.
+
+.. method:: Display.wait_vsync()
+
+   Wait for the start of the next frame.
+
+.. method:: Display.deinit()
+
+   Stop the display controller and the DSI link. Calling it again has no
+   effect. The display is also deinitialised on soft reset.
+
+The waiting methods raise ``OSError(ETIMEDOUT)`` if no frame starts within
+100 ms, and ``OSError(EIO)`` on a display controller bus error or underflow.
+All methods except ``deinit()`` raise ``OSError(ENODEV)`` after the display
+has been deinitialised.
+
+Attributes and constants
+^^^^^^^^^^^^^^^^^^^^^^^^
+
+.. attribute:: Display.width
+               Display.height
+               Display.stride
+
+   The visible size and the line stride, in pixels.
+
+.. data:: Display.RGB565
+
+   16-bit RGB pixel format, the only one supported.
+
 UART
 ----
 
