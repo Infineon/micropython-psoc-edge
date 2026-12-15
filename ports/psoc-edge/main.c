@@ -211,14 +211,14 @@ soft_reset:
         int ret = pyexec_file_if_exists("/boot.py");
 
         if (ret & PYEXEC_FORCED_EXIT) {
-            goto soft_reset;
+            goto soft_reset_exit;
         }
 
         if (pyexec_mode_kind == PYEXEC_MODE_FRIENDLY_REPL) {
             ret = pyexec_file_if_exists("/main.py");
 
             if (ret & PYEXEC_FORCED_EXIT) {
-                goto soft_reset;
+                goto soft_reset_exit;
             }
         }
     }
@@ -235,6 +235,7 @@ soft_reset:
         }
     }
 
+soft_reset_exit:
     mp_printf(&mp_plat_print, "MPY: soft reboot\n");
 
 
