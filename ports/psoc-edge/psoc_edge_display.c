@@ -51,7 +51,6 @@
 #define DISPLAY_MAX_LANES (2)
 #define DISPLAY_MAX_LANE_RATE (2500000000U)
 #define DISPLAY_FRAME_TIMEOUT_MS (100)
-#define DISPLAY_FORMAT_RGB565 (0)
 
 // Framebuffers live in the BSP's non-cacheable graphics memory (gfx_mem), so
 // the display controller sees CPU writes without cache maintenance.
@@ -61,7 +60,6 @@ __attribute__((section(".cy_gpu_buf"), aligned(128)));
 typedef struct _psoc_edge_display_obj_t {
     mp_obj_base_t base;
     bool active;
-    uint16_t width;
     uint16_t height;
     uint16_t stride;
     cy_stc_gfx_context_t context;
@@ -151,13 +149,13 @@ static mp_uint_t display_arg_range(mp_obj_t arg, mp_uint_t min, mp_uint_t max, q
 
 // Display(width, height, *, hsync_front_porch, hsync_back_porch, hsync_pulse_width,
 //         vsync_front_porch, vsync_back_porch, vsync_pulse_width, pixel_clock,
-//         lanes, lane_rate, stride=None, format=Display.RGB565)
+//         lanes, lane_rate, stride=None)
 static mp_obj_t psoc_edge_display_make_new(const mp_obj_type_t *type, size_t n_args, size_t n_kw, const mp_obj_t *all_args) {
     enum {
         ARG_width, ARG_height,
         ARG_hsync_front_porch, ARG_hsync_back_porch, ARG_hsync_pulse_width,
         ARG_vsync_front_porch, ARG_vsync_back_porch, ARG_vsync_pulse_width,
-        ARG_pixel_clock, ARG_lanes, ARG_lane_rate, ARG_stride, ARG_format,
+        ARG_pixel_clock, ARG_lanes, ARG_lane_rate, ARG_stride,
     };
     static const mp_arg_t allowed_args[] = {
         { MP_QSTR_width, MP_ARG_REQUIRED | MP_ARG_OBJ, {.u_obj = MP_OBJ_NULL} },
@@ -172,7 +170,6 @@ static mp_obj_t psoc_edge_display_make_new(const mp_obj_type_t *type, size_t n_a
         { MP_QSTR_lanes, MP_ARG_REQUIRED | MP_ARG_KW_ONLY | MP_ARG_OBJ, {.u_obj = MP_OBJ_NULL} },
         { MP_QSTR_lane_rate, MP_ARG_REQUIRED | MP_ARG_KW_ONLY | MP_ARG_OBJ, {.u_obj = MP_OBJ_NULL} },
         { MP_QSTR_stride, MP_ARG_KW_ONLY | MP_ARG_OBJ, {.u_obj = mp_const_none} },
-        { MP_QSTR_format, MP_ARG_KW_ONLY | MP_ARG_INT, {.u_int = DISPLAY_FORMAT_RGB565} },
     };
     mp_arg_val_t args[MP_ARRAY_SIZE(allowed_args)];
     mp_arg_parse_all_kw_array(n_args, n_kw, all_args, MP_ARRAY_SIZE(allowed_args), allowed_args, args);
@@ -181,10 +178,6 @@ static mp_obj_t psoc_edge_display_make_new(const mp_obj_type_t *type, size_t n_a
     if (self->active) {
         mp_raise_OSError(MP_EBUSY);
     }
-    if (args[ARG_format].u_int != DISPLAY_FORMAT_RGB565) {
-        mp_raise_ValueError(MP_ERROR_TEXT("unsupported format"));
-    }
-
     mp_uint_t width = display_arg_range(args[ARG_width].u_obj, 1, DISPLAY_MAX_DIMENSION, MP_QSTR_width);
     mp_uint_t height = display_arg_range(args[ARG_height].u_obj, 1, DISPLAY_MAX_DIMENSION, MP_QSTR_height);
     mp_uint_t stride;
@@ -269,37 +262,32 @@ static mp_obj_t psoc_edge_display_make_new(const mp_obj_type_t *type, size_t n_a
         mp_raise_OSError(MP_EIO);
     }
 
-    self->width = width;
     self->height = height;
     self->stride = stride;
     self->active = true;
     return MP_OBJ_FROM_PTR(self);
 }
 
-static void psoc_edge_display_print(const mp_print_t *print, mp_obj_t self_in, mp_print_kind_t kind) {
-    psoc_edge_display_obj_t *self = MP_OBJ_TO_PTR(self_in);
-    if (self->active) {
-        mp_printf(print, "Display(%u, %u, stride=%u)", self->width, self->height, self->stride);
-    } else {
-        mp_printf(print, "Display(deinit)");
-    }
-}
-
-static mp_obj_t psoc_edge_display_buffer(mp_obj_t self_in, mp_obj_t index_in) {
-    psoc_edge_display_obj_t *self = display_get_active(self_in);
+static size_t display_buffer_index(mp_obj_t index_in) {
     mp_int_t index = mp_obj_get_int(index_in);
     if (index < 0 || index >= DISPLAY_NUM_BUFFERS) {
         mp_raise_ValueError(MP_ERROR_TEXT("buffer index out of range"));
     }
+    return index;
+}
+
+static mp_obj_t psoc_edge_display_buffer(mp_obj_t self_in, mp_obj_t index_in) {
+    psoc_edge_display_obj_t *self = display_get_active(self_in);
+    size_t index = display_buffer_index(index_in);
     return mp_obj_new_memoryview('B' | MP_OBJ_ARRAY_TYPECODE_FLAG_RW,
         self->stride * self->height * DISPLAY_BYTES_PER_PIXEL, display_fb[index]);
 }
 static MP_DEFINE_CONST_FUN_OBJ_2(psoc_edge_display_buffer_obj, psoc_edge_display_buffer);
 
 static mp_obj_t psoc_edge_display_show(size_t n_args, const mp_obj_t *pos_args, mp_map_t *kw_args) {
-    enum { ARG_buf, ARG_wait };
+    enum { ARG_index, ARG_wait };
     static const mp_arg_t allowed_args[] = {
-        { MP_QSTR_buf, MP_ARG_REQUIRED | MP_ARG_OBJ, {.u_obj = MP_OBJ_NULL} },
+        { MP_QSTR_index, MP_ARG_REQUIRED | MP_ARG_OBJ, {.u_obj = MP_OBJ_NULL} },
         { MP_QSTR_wait, MP_ARG_KW_ONLY | MP_ARG_BOOL, {.u_bool = true} },
     };
     psoc_edge_display_obj_t *self = display_get_active(pos_args[0]);
@@ -307,24 +295,13 @@ static mp_obj_t psoc_edge_display_show(size_t n_args, const mp_obj_t *pos_args, 
     mp_arg_parse_all(n_args - 1, pos_args + 1, kw_args, MP_ARRAY_SIZE(allowed_args), allowed_args, args);
 
     cy_en_gfx_status_t status;
-    if (args[ARG_buf].u_obj == mp_const_none) {
+    if (args[ARG_index].u_obj == mp_const_none) {
         status = Cy_GFXSS_Set_Layer_Enabled(GFXSS, GFX_LAYER_GRAPHICS, false);
     } else {
-        mp_buffer_info_t bufinfo;
-        mp_get_buffer_raise(args[ARG_buf].u_obj, &bufinfo, MP_BUFFER_READ);
-        size_t frame_len = self->stride * self->height * DISPLAY_BYTES_PER_PIXEL;
-        uint8_t *fb = NULL;
-        for (size_t i = 0; i < DISPLAY_NUM_BUFFERS; ++i) {
-            if (bufinfo.buf == display_fb[i] && bufinfo.len >= frame_len) {
-                fb = display_fb[i];
-            }
-        }
-        if (fb == NULL) {
-            mp_raise_ValueError(MP_ERROR_TEXT("not a display buffer"));
-        }
+        size_t index = display_buffer_index(args[ARG_index].u_obj);
         // Order CPU writes to the framebuffer before the scan-out switch.
         __DSB();
-        status = Cy_GFXSS_Set_FrameBuffer(GFXSS, (uint32_t *)fb, &self->context);
+        status = Cy_GFXSS_Set_FrameBuffer(GFXSS, (uint32_t *)display_fb[index], &self->context);
         if (status == CY_GFX_SUCCESS) {
             status = Cy_GFXSS_Set_Layer_Enabled(GFXSS, GFX_LAYER_GRAPHICS, true);
         }
@@ -356,11 +333,7 @@ static void psoc_edge_display_attr(mp_obj_t self_in, qstr attr, mp_obj_t *dest) 
         return;
     }
     psoc_edge_display_obj_t *self = MP_OBJ_TO_PTR(self_in);
-    if (attr == MP_QSTR_width) {
-        dest[0] = MP_OBJ_NEW_SMALL_INT(self->width);
-    } else if (attr == MP_QSTR_height) {
-        dest[0] = MP_OBJ_NEW_SMALL_INT(self->height);
-    } else if (attr == MP_QSTR_stride) {
+    if (attr == MP_QSTR_stride) {
         dest[0] = MP_OBJ_NEW_SMALL_INT(self->stride);
     } else {
         // Continue lookup in locals_dict.
@@ -373,7 +346,6 @@ static const mp_rom_map_elem_t psoc_edge_display_locals_dict_table[] = {
     { MP_ROM_QSTR(MP_QSTR_show), MP_ROM_PTR(&psoc_edge_display_show_obj) },
     { MP_ROM_QSTR(MP_QSTR_wait_vsync), MP_ROM_PTR(&psoc_edge_display_wait_vsync_obj) },
     { MP_ROM_QSTR(MP_QSTR_deinit), MP_ROM_PTR(&psoc_edge_display_deinit_obj) },
-    { MP_ROM_QSTR(MP_QSTR_RGB565), MP_ROM_INT(DISPLAY_FORMAT_RGB565) },
 };
 static MP_DEFINE_CONST_DICT(psoc_edge_display_locals_dict, psoc_edge_display_locals_dict_table);
 
@@ -382,7 +354,6 @@ MP_DEFINE_CONST_OBJ_TYPE(
     MP_QSTR_Display,
     MP_TYPE_FLAG_NONE,
     make_new, psoc_edge_display_make_new,
-    print, psoc_edge_display_print,
     attr, psoc_edge_display_attr,
     locals_dict, &psoc_edge_display_locals_dict
     );

@@ -899,14 +899,14 @@ Example for an 800x480 panel on a single DSI lane::
         lane_rate=810_000_000,
     )
     buf = disp.buffer(1)
-    fb = framebuf.FrameBuffer(buf, disp.width, disp.height, framebuf.RGB565, disp.stride)
+    fb = framebuf.FrameBuffer(buf, 800, 480, framebuf.RGB565, disp.stride)
     fb.fill(0x001F)
-    disp.show(buf)  # page flip at the next vertical sync
+    disp.show(1)  # page flip at the next vertical sync
 
 Constructor
 ^^^^^^^^^^^
 
-.. class:: psoc_edge.Display(width, height, *, hsync_front_porch, hsync_back_porch, hsync_pulse_width, vsync_front_porch, vsync_back_porch, vsync_pulse_width, pixel_clock, lanes, lane_rate, stride=None, format=Display.RGB565)
+.. class:: psoc_edge.Display(width, height, *, hsync_front_porch, hsync_back_porch, hsync_pulse_width, vsync_front_porch, vsync_back_porch, vsync_pulse_width, pixel_clock, lanes, lane_rate, stride=None)
 
    Initialise the display and return the display object. Only one display can
    be active at a time; constructing a second one raises ``OSError(EBUSY)``.
@@ -921,7 +921,6 @@ Constructor
      - ``stride`` is the framebuffer line length in pixels. It must be at least
        ``width`` and a multiple of 64, as the display controller reads lines in
        128-byte bursts. Defaults to ``width`` rounded up to a multiple of 64.
-     - ``format`` is the pixel format; only ``Display.RGB565`` is supported.
 
    The display controller has no separate memory pitch, so each line sent over
    DSI is ``stride`` pixels long. A panel narrower than the stride shows the
@@ -941,14 +940,13 @@ Methods
    ``stride * height * 2`` bytes. The memory is statically allocated outside
    the heap and read directly by the display controller.
 
-.. method:: Display.show(buf, *, wait=True)
+.. method:: Display.show(index, *, wait=True)
 
-   Scan out ``buf``, which must be a buffer returned by ``Display.buffer()``;
-   other buffers raise ``ValueError``. Nothing is copied: the new address
+   Scan out framebuffer ``index`` (0 or 1). Nothing is copied: the new address
    takes effect at the next vertical sync. With ``wait=True`` the call returns
    once that frame has started, so the previously shown buffer can be drawn
    into. ``show(None)`` disables the layer and blanks the panel; the next
-   ``show(buf)`` enables it again.
+   ``show(index)`` enables it again.
 
 .. method:: Display.wait_vsync()
 
@@ -964,18 +962,12 @@ The waiting methods raise ``OSError(ETIMEDOUT)`` if no frame starts within
 All methods except ``deinit()`` raise ``OSError(ENODEV)`` after the display
 has been deinitialised.
 
-Attributes and constants
-^^^^^^^^^^^^^^^^^^^^^^^^
+Attributes
+^^^^^^^^^^
 
-.. attribute:: Display.width
-               Display.height
-               Display.stride
+.. attribute:: Display.stride
 
-   The visible size and the line stride, in pixels.
-
-.. data:: Display.RGB565
-
-   16-bit RGB pixel format, the only one supported.
+   The framebuffer line stride, in pixels.
 
 UART
 ----
