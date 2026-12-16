@@ -34,17 +34,21 @@ if "VfsLfs2" in dir(os):
     f = open("/test_lfs2.txt", "w")
     f.write(test_string)
     f.close()
+    # A closed LittleFS file still owns its cache until it is collected.
+    del f
 
     # Read back the contents
     f = open("/test_lfs2.txt", "r")
     if f.read() == test_string:
         print("Test successful")
     f.close()
+    del f
 
     # Open a file and do some operation
     f = open("/test_lfs2_2.txt", "w")
     f.write(long_test_string)
     f.close()
+    del f
 
     # Read back the contents
     f = open("/test_lfs2_2.txt", "r")
