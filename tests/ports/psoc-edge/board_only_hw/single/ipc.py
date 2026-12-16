@@ -79,6 +79,8 @@ def svc1_cb(client, state=rx, matcher=chunk_matches):
             got += n
         state["len"] = got
         state["ok"] = ok and got == total
+        # Release the verified payload before the next one is allocated.
+        state["ref"] = None
         state["count"] += 1
     else:
         svc1["received"] = True
