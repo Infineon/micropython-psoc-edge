@@ -39,6 +39,9 @@ typedef enum {
 } system_reset_reason_t;
 
 extern const mp_obj_type_t psoc_edge_qspi_flash_type;
+extern const mp_obj_type_t psoc_edge_display_type;
+
+void psoc_edge_display_deinit(void);
 
 mp_obj_t psocedge_system_reset_cause(void);
 
