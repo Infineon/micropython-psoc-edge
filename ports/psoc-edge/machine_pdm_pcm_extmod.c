@@ -89,7 +89,8 @@ static void fill_appbuf_from_ringbuf_non_blocking(machine_pdm_pcm_obj_t *self);
 
 // The port must provide implementations of these low-level PDM PCM functions.
 static void mp_machine_pdm_pcm_init_helper(machine_pdm_pcm_obj_t *self, mp_arg_val_t *args);
-static machine_pdm_pcm_obj_t *mp_machine_pdm_pcm_make_new_instance(mp_int_t pdm_pcm_id);
+static machine_pdm_pcm_obj_t *mp_machine_pdm_pcm_make_new_instance(mp_obj_t id_obj, mp_arg_val_t *args);
+static bool mp_machine_pdm_pcm_is_active(machine_pdm_pcm_obj_t *self);
 static void mp_machine_pdm_pcm_deinit(machine_pdm_pcm_obj_t *self);
 static void mp_machine_pdm_pcm_irq_update(machine_pdm_pcm_obj_t *self);
 
@@ -182,32 +183,27 @@ static void fill_appbuf_from_ringbuf_non_blocking(machine_pdm_pcm_obj_t *self) {
 
 #define PDM_PCM_IBUF_DEFAULT_SIZE_IN_BYTES 4000
 
-MP_NOINLINE static void machine_pdm_pcm_init_helper(machine_pdm_pcm_obj_t *self, size_t n_pos_args, const mp_obj_t *pos_args, mp_map_t *kw_args) {
-    static const mp_arg_t allowed_args[] = {
-        { MP_QSTR_sck,             MP_ARG_KW_ONLY | MP_ARG_REQUIRED | MP_ARG_OBJ,   {.u_obj = MP_OBJ_NULL} },
-        { MP_QSTR_data,            MP_ARG_KW_ONLY | MP_ARG_REQUIRED | MP_ARG_OBJ,   {.u_obj = MP_OBJ_NULL} },
-        { MP_QSTR_sample_rate,     MP_ARG_KW_ONLY | MP_ARG_REQUIRED | MP_ARG_INT,   {.u_int = 16000} },
-        { MP_QSTR_bits,            MP_ARG_KW_ONLY | MP_ARG_REQUIRED | MP_ARG_INT,   {.u_int = 16} },
-        { MP_QSTR_format,          MP_ARG_KW_ONLY | MP_ARG_REQUIRED | MP_ARG_INT,   {.u_int = MONO} },
-        { MP_QSTR_gain,            MP_ARG_KW_ONLY | MP_ARG_OBJ,   {.u_obj = mp_const_none} },
-        { MP_QSTR_ibuf,            MP_ARG_KW_ONLY | MP_ARG_INT,   {.u_int = PDM_PCM_IBUF_DEFAULT_SIZE_IN_BYTES} },
-    };
-
-    mp_arg_val_t args[MP_ARRAY_SIZE(allowed_args)];
-    mp_arg_parse_all(n_pos_args, pos_args, kw_args, MP_ARRAY_SIZE(allowed_args), allowed_args, args);
-
-    mp_machine_pdm_pcm_init_helper(self, args);
-}
+static const mp_arg_t machine_pdm_pcm_allowed_args[] = {
+    { MP_QSTR_sck,             MP_ARG_KW_ONLY | MP_ARG_OBJ,   {.u_rom_obj = MP_ROM_NONE} },
+    { MP_QSTR_data,            MP_ARG_KW_ONLY | MP_ARG_OBJ,   {.u_rom_obj = MP_ROM_NONE} },
+    { MP_QSTR_sample_rate,     MP_ARG_KW_ONLY | MP_ARG_INT,   {.u_int = SAMPLE_RATE_16000} },
+    { MP_QSTR_bits,            MP_ARG_KW_ONLY | MP_ARG_INT,   {.u_int = BITS_16} },
+    { MP_QSTR_format,          MP_ARG_KW_ONLY | MP_ARG_INT,   {.u_int = MONO} },
+    { MP_QSTR_gain,            MP_ARG_KW_ONLY | MP_ARG_OBJ,   {.u_rom_obj = MP_ROM_NONE} },
+    { MP_QSTR_ibuf,            MP_ARG_KW_ONLY | MP_ARG_INT,   {.u_int = PDM_PCM_IBUF_DEFAULT_SIZE_IN_BYTES} },
+};
 
 static void machine_pdm_pcm_print(const mp_print_t *print, mp_obj_t self_in, mp_print_kind_t kind) {
     machine_pdm_pcm_obj_t *self = MP_OBJ_TO_PTR(self_in);
-    mp_printf(print, "PDM_PCM(sck="MP_HAL_PIN_FMT ", "
+    mp_printf(print, "PDM_PCM(id=%u, "
+        "sck="MP_HAL_PIN_FMT ", "
         "data="MP_HAL_PIN_FMT ", "
         "sample_rate=%ld, "
         "bits=%u, "
         "format=%u, "
         "gain=%f, "
         "ibuf=%d)",
+        self->id,
         mp_hal_pin_name(self->sck),
         mp_hal_pin_name(self->data),
         self->sample_rate,
@@ -218,21 +214,29 @@ static void machine_pdm_pcm_print(const mp_print_t *print, mp_obj_t self_in, mp_
         );
 }
 
-static mp_obj_t machine_pdm_pcm_make_new(const mp_obj_type_t *type, size_t n_pos_args, size_t n_kw_args, const mp_obj_t *args) {
-    mp_arg_check_num(n_pos_args, n_kw_args, 0, MP_OBJ_FUN_ARGS_MAX, true);
-
-    machine_pdm_pcm_obj_t *self = mp_machine_pdm_pcm_make_new_instance(0);
+// PDM_PCM([id], ...): the constructor sets the id, everything else is delegated to init.
+static mp_obj_t machine_pdm_pcm_make_new(const mp_obj_type_t *type, size_t n_pos_args, size_t n_kw_args, const mp_obj_t *all_args) {
+    mp_arg_check_num(n_pos_args, n_kw_args, 0, 1, true);
 
     mp_map_t kw_args;
-    mp_map_init_fixed_table(&kw_args, n_kw_args, args + n_pos_args);
-    machine_pdm_pcm_init_helper(self, n_pos_args, args, &kw_args);
+    mp_map_init_fixed_table(&kw_args, n_kw_args, all_args + n_pos_args);
+    mp_arg_val_t args[MP_ARRAY_SIZE(machine_pdm_pcm_allowed_args)];
+    mp_arg_parse_all(0, NULL, &kw_args, MP_ARRAY_SIZE(machine_pdm_pcm_allowed_args), machine_pdm_pcm_allowed_args, args);
+
+    // A live object for the id (given or resolved from the pins) is reused and reconfigured.
+    mp_obj_t id_obj = (n_pos_args > 0) ? all_args[0] : MP_OBJ_NULL;
+    machine_pdm_pcm_obj_t *self = mp_machine_pdm_pcm_make_new_instance(id_obj, args);
+    mp_machine_pdm_pcm_init_helper(self, args);
 
     return MP_OBJ_FROM_PTR(self);
 }
 
+// PDM_PCM.init(): reconfigures the object, keeping the id set by the constructor.
 static mp_obj_t machine_pdm_pcm_init(size_t n_pos_args, const mp_obj_t *pos_args, mp_map_t *kw_args) {
     machine_pdm_pcm_obj_t *self = MP_OBJ_TO_PTR(pos_args[0]);
-    machine_pdm_pcm_init_helper(self, n_pos_args - 1, pos_args + 1, kw_args);
+    mp_arg_val_t args[MP_ARRAY_SIZE(machine_pdm_pcm_allowed_args)];
+    mp_arg_parse_all(n_pos_args - 1, pos_args + 1, kw_args, MP_ARRAY_SIZE(machine_pdm_pcm_allowed_args), machine_pdm_pcm_allowed_args, args);
+    mp_machine_pdm_pcm_init_helper(self, args);
     return mp_const_none;
 }
 static MP_DEFINE_CONST_FUN_OBJ_KW(machine_pdm_pcm_init_obj, 1, machine_pdm_pcm_init);
@@ -287,6 +291,11 @@ static const mp_rom_map_elem_t machine_pdm_pcm_locals_dict_table[] = {
 
 static mp_uint_t machine_pdm_pcm_stream_read(mp_obj_t self_in, void *buf_in, mp_uint_t size, int *errcode) {
     machine_pdm_pcm_obj_t *self = MP_OBJ_TO_PTR(self_in);
+
+    if (!mp_machine_pdm_pcm_is_active(self)) {
+        *errcode = MP_EPERM;
+        return MP_STREAM_ERROR;
+    }
 
     uint8_t appbuf_sample_size_in_bytes = (self->bits / 8) * (self->format == STEREO ? 2: 1);
 
