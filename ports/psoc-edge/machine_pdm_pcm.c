@@ -33,6 +33,7 @@
 #include "sys_int.h"
 
 #include "extmod/vfs.h"
+#include "py/mperrno.h"
 #include "py/stream.h"
 #include "py/runtime.h"
 
@@ -140,7 +141,6 @@ typedef struct _pdm_pcm_block_obj_t {
     uint8_t id;
     PDM_Type *periph;
     en_clk_dst_t clk;
-    pclk_div_obj_t *pclk_div;
     uint8_t mmio_peri_nr;
     uint8_t mmio_group_nr;
     uint8_t mmio_slave_nr;
@@ -150,7 +150,14 @@ typedef struct _pdm_pcm_block_obj_t {
 /**
  * For the current PSE8x family there is only one PDM block.
  */
-static pdm_pcm_block_obj_t pdm_pcm_block_obj[1] = { { 0, PDM0, PCLK_PDM0_CLK_IF_SRSS, NULL, CY_MMIO_PDM0_PERI_NR, CY_MMIO_PDM0_GROUP_NR, CY_MMIO_PDM0_SLAVE_NR, 0 } };
+#define PDM_PCM_NUM_BLOCKS (1)
+static pdm_pcm_block_obj_t pdm_pcm_block_obj[PDM_PCM_NUM_BLOCKS] = { { 0, PDM0, PCLK_PDM0_CLK_IF_SRSS, CY_MMIO_PDM0_PERI_NR, CY_MMIO_PDM0_GROUP_NR, CY_MMIO_PDM0_SLAVE_NR, 0 } };
+
+/**
+ * The clock divider object is allocated on the GC heap. As the block
+ * objects are not, it is kept in a root pointer to not be collected.
+ */
+MP_REGISTER_ROOT_POINTER(struct _pclk_div_obj_t *machine_pdm_pcm_pclk_div[PDM_PCM_NUM_BLOCKS]);
 
 static void pdm_pcm_block_clk_init(pdm_pcm_block_obj_t *block) {
     pclk_div_slave_init(block->clk, block->mmio_peri_nr, block->mmio_group_nr, block->mmio_slave_nr);
@@ -174,8 +181,8 @@ static void pdm_pcm_block_clk_init(pdm_pcm_block_obj_t *block) {
     #define DIV_ROUND(x, d)    (((x) + (d) / 2) / (d))
     uint32_t divider = DIV_ROUND(clock_freq, PDM_PCM_MASTER_CLOCK_FREQ) - 1;
 
-    block->pclk_div = pclk_div_init(block->clk, divider, 0);
-    if (block->pclk_div == NULL) {
+    MP_STATE_PORT(machine_pdm_pcm_pclk_div[block->id]) = pclk_div_init(block->clk, divider, 0);
+    if (MP_STATE_PORT(machine_pdm_pcm_pclk_div[block->id]) == NULL) {
         mp_raise_msg_varg(&mp_type_ValueError, MP_ERROR_TEXT("failed to initialize clock divider for PDM PCM(%u)"), block->id);
     }
 #undef PDM_PCM_MASTER_CLOCK_FREQ
@@ -183,7 +190,8 @@ static void pdm_pcm_block_clk_init(pdm_pcm_block_obj_t *block) {
 }
 
 static void pdm_pcm_block_clk_deinit(pdm_pcm_block_obj_t *block) {
-    pclk_div_deinit(block->pclk_div);
+    pclk_div_deinit(MP_STATE_PORT(machine_pdm_pcm_pclk_div[block->id]));
+    MP_STATE_PORT(machine_pdm_pcm_pclk_div[block->id]) = NULL;
     pclk_div_slave_deinit(block->mmio_peri_nr, block->mmio_group_nr, block->mmio_slave_nr);
 }
 
@@ -212,11 +220,15 @@ static void pdm_pcm_block_init(pdm_pcm_block_obj_t *block) {
      */
     #define PDM_PCK_BLOCK_DIVIDER (7)
 
+    /**
+     * The data routing is set per channel when it is initialized.
+     * See pdm_pcm_channel_route().
+     */
     cy_stc_pdm_pcm_config_v2_t pdm_pcm_block_conf = {
         .clkDiv = PDM_PCK_BLOCK_DIVIDER,
         .clksel = CY_PDM_PCM_SEL_SRSS_CLOCK,
         .halverate = CY_PDM_PCM_RATE_FULL,
-        .route = 4,
+        .route = 0,
         .fir0_coeff_user_value = false,
         .fir1_coeff_user_value = false,
     };
@@ -253,6 +265,7 @@ typedef struct _pdm_pcm_channel_obj_t {
     uint8_t id;
     sys_int_cfg_t irq;
     mp_obj_t parent;
+    bool initialized;
 } pdm_pcm_channel_obj_t;
 
 /* Forward declaration */
@@ -290,15 +303,28 @@ static pdm_pcm_channel_obj_t *pdm_pcm_channel_alloc(uint8_t channel_id, mp_obj_t
 }
 
 static void pdm_pcm_channel_free(pdm_pcm_channel_obj_t *chan_obj) {
-    if (chan_obj->id >= MICROPY_PY_MACHINE_PDM_PCM_NUM_ENTRIES) {
-        mp_raise_ValueError(MP_ERROR_TEXT("invalid channel id"));
-    }
     chan_obj->parent = NULL;
+}
+
+/**
+ * Each PDM receiver has a 1-bit data select field. When set, the receiver
+ * samples the data input of its pair channel (id ^ 1) instead of its own.
+ * This is how the second channel of a stereo pair reads the shared data line.
+ * The PDL only sets the whole register for all channels on the block init.
+ */
+static void pdm_pcm_channel_route(pdm_pcm_channel_obj_t *chan_obj, bool use_pair_channel_data) {
+    uint32_t data_sel_mask = _VAL2FLD(PDM_ROUTE_CTL_DATA_SEL, 1UL << chan_obj->id);
+    if (use_pair_channel_data) {
+        PDM_PCM_ROUTE_CTL(chan_obj->block->periph) |= data_sel_mask;
+    } else {
+        PDM_PCM_ROUTE_CTL(chan_obj->block->periph) &= ~data_sel_mask;
+    }
 }
 
 static void pdm_pcm_channel_init(pdm_pcm_channel_obj_t *chan_obj, sample_rate_t sample_rate, pdm_pcm_word_length_t word_length, bool second_channel) {
 
     pdm_pcm_block_init(chan_obj->block);
+    chan_obj->initialized = true;
 
     Cy_PDM_PCM_Channel_Enable(chan_obj->block->periph, chan_obj->id);
 
@@ -327,11 +353,19 @@ static void pdm_pcm_channel_init(pdm_pcm_channel_obj_t *chan_obj, sample_rate_t 
 
     cy_en_pdm_pcm_status_t ret = Cy_PDM_PCM_Channel_Init(chan_obj->block->periph, &channel_config, chan_obj->id);
     pdm_pcm_assert_raise_val("PDM PCM channel initialization failed with code: %d \r\n", ret);
+
+    pdm_pcm_channel_route(chan_obj, second_channel);
 }
 
 static void pdm_pcm_channel_deinit(pdm_pcm_channel_obj_t *chan_obj) {
+    if (!chan_obj->initialized) {
+        return;
+    }
+    Cy_PDM_PCM_DeActivate_Channel(chan_obj->block->periph, chan_obj->id);
+    pdm_pcm_channel_route(chan_obj, false);
     Cy_PDM_PCM_Channel_DeInit(chan_obj->block->periph, chan_obj->id);
     Cy_PDM_PCM_Channel_Disable(chan_obj->block->periph, chan_obj->id);
+    chan_obj->initialized = false;
     pdm_pcm_block_deinit(chan_obj->block);
 }
 
@@ -351,7 +385,7 @@ static void pdm_pcm_channel_irq_deinit(pdm_pcm_channel_obj_t *chan_obj) {
 
 typedef struct _machine_pdm_pcm_obj_t {
     mp_obj_base_t base;
-    uint8_t id;     // Private variable in this port. ID not associated to any port pin pdm-pcm group.
+    uint8_t id;     // PDM channel. For stereo, the second channel is its pair (id ^ 1).
     mp_hal_pin_obj_t sck;
     mp_hal_pin_obj_t data;
     io_mode_t io_mode;
@@ -462,42 +496,7 @@ static void pdm_pcm_channel_irq_handler(uint8_t pdm_pcm_channel) {
 
 /* -------------------------------- Private Functions -------------------------------- */
 
-static void pdm_pcm_init(machine_pdm_pcm_obj_t *self) {
-    self->irq_channel = self->channels[0];
-    pdm_pcm_channel_init(self->channels[0], self->sample_rate, self->bits, false);
-    if (self->format == STEREO) {
-        self->irq_channel = self->channels[1];
-        pdm_pcm_channel_init(self->channels[1], self->sample_rate, self->bits, true);
-    }
-    pdm_pcm_channel_irq_init(self->irq_channel);
-}
-
-static inline void pdm_pcm_alloc_channels(machine_pdm_pcm_obj_t *self, format_t format, const mp_hal_pin_af_config_t *af_config) {
-    /**
-     * The allowed pairs are form or consecutive odd + even channel starting
-     * from 0.
-     * Therefore, to find the secondary channel  id, XORing the primary
-     * channel id with 0x01 will give the id of the other channel in the pair.
-     */
-    self->channels[0] = pdm_pcm_channel_alloc(af_config->af->unit, self);
-    if (format == STEREO) {
-        self->channels[1] = pdm_pcm_channel_alloc(af_config->af->unit ^ 0x01, self);
-    }
-}
-
-static void pdm_pcm_start(machine_pdm_pcm_obj_t *self) {
-    Cy_PDM_PCM_Activate_Channel(self->channels[0]->block->periph, self->channels[0]->id);
-    if (self->format == STEREO) {
-        Cy_PDM_PCM_Activate_Channel(self->channels[1]->block->periph, self->channels[1]->id);
-    }
-};
-
-static void pdm_pcm_stop(machine_pdm_pcm_obj_t *self) {
-    Cy_PDM_PCM_DeActivate_Channel(self->channels[0]->block->periph, self->channels[0]->id);
-    if (self->format == STEREO) {
-        Cy_PDM_PCM_DeActivate_Channel(self->channels[1]->block->periph, self->channels[1]->id);
-    }
-}
+#define PDM_PCM_NUM_PINS            (2)
 
 #define PDM_PCM_DEFAULT_GAIN_DB     (23.0)
 #define PDM_PCM_MIN_GAIN_DB         (-103.0)
@@ -530,99 +529,183 @@ static void pdm_pcm_set_gain(machine_pdm_pcm_obj_t *self) {
     }
 }
 
+// Resolves the id and the pin AF config from the pins given (None if not given).
+static machine_pin_af_unit_t pdm_pcm_pins_resolve(mp_hal_pin_af_config_t *pins_af_config, machine_pin_af_unit_t pdm_pcm_id, const mp_obj_t *pins) {
+    pins_af_config[0] = MP_HAL_PIN_AF_CONF_INIT_GPIO_SIGNAL(CY_GPIO_DM_STRONG_IN_OFF, 1, MACHINE_PIN_AF_SIGNAL_PDM_CLK);
+    pins_af_config[1] = MP_HAL_PIN_AF_CONF_INIT_GPIO_SIGNAL(CY_GPIO_DM_HIGHZ, 1, MACHINE_PIN_AF_SIGNAL_PDM_DATA);
+    return mp_hal_periph_pins_af_resolve(pins_af_config, PDM_PCM_NUM_PINS, MACHINE_PIN_AF_FN_PDM, pdm_pcm_id, pins);
+}
+
+/**
+ * The stereo pairs are formed by consecutive even + odd channels.
+ * XORing a channel id with 0x01 gives the other channel of the pair.
+ */
+static inline uint8_t pdm_pcm_pair_channel_id(uint8_t channel_id) {
+    return channel_id ^ 0x01;
+}
+
+static void pdm_pcm_check_channel_available(machine_pdm_pcm_obj_t *self, uint8_t channel_id) {
+    machine_pdm_pcm_obj_t *owner = (machine_pdm_pcm_obj_t *)pdm_pcm_channel_obj[channel_id].parent;
+    if (owner != NULL && owner != self) {
+        mp_raise_msg_varg(&mp_type_ValueError, MP_ERROR_TEXT("PDM channel %u is used by PDM_PCM(%u)"), channel_id, owner->id);
+    }
+}
+
+static inline bool pdm_pcm_is_active(machine_pdm_pcm_obj_t *self) {
+    return self->channels[0] != NULL;
+}
+
+// Releases the interrupt and channels of the object. Safe on an inactive or partially initialized object.
+static void pdm_pcm_release(machine_pdm_pcm_obj_t *self) {
+    if (self->irq_channel != NULL) {
+        pdm_pcm_channel_irq_deinit(self->irq_channel);
+        self->irq_channel = NULL;
+    }
+    for (uint8_t i = 0; i < MP_ARRAY_SIZE(self->channels); i++) {
+        if (self->channels[i] != NULL) {
+            pdm_pcm_channel_deinit(self->channels[i]);
+            pdm_pcm_channel_free(self->channels[i]);
+            self->channels[i] = NULL;
+        }
+    }
+    if (MP_STATE_PORT(machine_pdm_pcm_obj[self->id]) == self) {
+        MP_STATE_PORT(machine_pdm_pcm_obj[self->id]) = NULL;
+    }
+}
+
+// Claims the channel(s), configures the pins and the hardware, and starts the reception.
+static void pdm_pcm_acquire(machine_pdm_pcm_obj_t *self, const mp_hal_pin_af_config_t *pins_af_config, size_t ring_buffer_len) {
+    self->channels[0] = pdm_pcm_channel_alloc(self->id, self);
+    if (self->format == STEREO) {
+        self->channels[1] = pdm_pcm_channel_alloc(pdm_pcm_pair_channel_id(self->id), self);
+    }
+
+    mp_hal_periph_pins_af_init(pins_af_config, PDM_PCM_NUM_PINS);
+
+    ringbuf_alloc(&self->ring_buffer, ring_buffer_len);
+    pdm_pcm_rx_buffer_init(&self->rx_buffer);
+
+    /**
+     * For stereo, the interrupt is taken from the second channel,
+     * which samples with a longer delay than the first one.
+     */
+    pdm_pcm_channel_obj_t *irq_channel = self->channels[0];
+    pdm_pcm_channel_init(self->channels[0], self->sample_rate, self->bits, false);
+    if (self->format == STEREO) {
+        pdm_pcm_channel_init(self->channels[1], self->sample_rate, self->bits, true);
+        irq_channel = self->channels[1];
+    }
+    pdm_pcm_channel_irq_init(irq_channel);
+    self->irq_channel = irq_channel;
+
+    pdm_pcm_set_gain(self);
+
+    MP_STATE_PORT(machine_pdm_pcm_obj[self->id]) = self;
+
+    Cy_PDM_PCM_Activate_Channel(self->channels[0]->block->periph, self->channels[0]->id);
+    if (self->format == STEREO) {
+        Cy_PDM_PCM_Activate_Channel(self->channels[1]->block->periph, self->channels[1]->id);
+    }
+}
+
 /* -------------------------------- Extmod API -------------------------------- */
 
-
+// (Re)configures the object. Arguments not given are reset to their defaults.
 static void mp_machine_pdm_pcm_init_helper(machine_pdm_pcm_obj_t *self, mp_arg_val_t *args) {
-    /**
-     * Get the pin objects passed by the constructor.
-     * Validate that they are valid PDM block and channel,
-     * and configure them with the adequate drive mode and
-     * alternate function.
-     * {
-     */
-    self->sck = mp_hal_get_pin_obj(args[ARG_sck].u_obj);
-    self->data = mp_hal_get_pin_obj(args[ARG_data].u_obj);
+    /* -- Validate all the parameters before touching the hardware -- */
+    const mp_obj_t pins[PDM_PCM_NUM_PINS] = { args[ARG_sck].u_obj, args[ARG_data].u_obj };
+    mp_hal_pin_af_config_t pins_af_config[PDM_PCM_NUM_PINS];
+    pdm_pcm_pins_resolve(pins_af_config, self->id, pins);
 
-    const mp_hal_pin_af_config_t pdm_pins_config[] = {
-        MP_HAL_PIN_AF_CONF_INIT(self->sck, CY_GPIO_DM_STRONG_IN_OFF, 1, MACHINE_PIN_AF_SIGNAL_PDM_CLK),
-        MP_HAL_PIN_AF_CONF_INIT(self->data, CY_GPIO_DM_HIGHZ, 1, MACHINE_PIN_AF_SIGNAL_PDM_DATA),
-    };
-
-    machine_pin_af_unit_t af_unit = MACHINE_PIN_AF_UNIT_NONE;
-    mp_hal_periph_pins_af_resolve_fn_unit(pdm_pins_config, 2, MACHINE_PIN_AF_FN_PDM, &af_unit);
-
-    mp_hal_periph_pins_af_init(pdm_pins_config, 2);
-    /** } */
-
-    /**
-     * Depending on the format, one or two channels
-     * are then allocated from the available channels.
-     * {
-     */
-    format_t pdm_pcm_format = args[ARG_format].u_int;
-    if ((pdm_pcm_format != MONO) &&
-        (pdm_pcm_format != STEREO)) {
+    format_t format = args[ARG_format].u_int;
+    if ((format != MONO) && (format != STEREO)) {
         mp_raise_ValueError(MP_ERROR_TEXT("invalid format"));
     }
-    self->format = pdm_pcm_format;
 
-    pdm_pcm_alloc_channels(self, self->format, &pdm_pins_config[0]);
-    /** } */
-
-    uint8_t pdm_pcm_word_length = args[ARG_bits].u_int;
-    if (pdm_pcm_word_length != BITS_16 &&
-        pdm_pcm_word_length != BITS_32) {
+    mp_int_t bits = args[ARG_bits].u_int;
+    if ((bits != BITS_16) && (bits != BITS_32)) {
         mp_raise_ValueError(MP_ERROR_TEXT("invalid word length"));
     }
-    self->bits = args[ARG_bits].u_int;
 
-    self->gain_db = PDM_PCM_DEFAULT_GAIN_DB;
-    if (args[ARG_gain].u_obj != mp_const_none) {
-        self->gain_db = mp_obj_get_float(args[ARG_gain].u_obj);
-    }
-
-    self->sample_rate = args[ARG_sample_rate].u_int;
-    if (self->sample_rate == 16000) {
+    mp_int_t sample_rate = args[ARG_sample_rate].u_int;
+    if (sample_rate != SAMPLE_RATE_16000) {
         /**
          * TODO: Enable different sample rates
          */
-    } else {
         mp_raise_ValueError(MP_ERROR_TEXT("rate not supported"));
     }
 
-    int32_t ring_buffer_len = args[ARG_ibuf].u_int;
+    mp_int_t ring_buffer_len = args[ARG_ibuf].u_int;
     if (ring_buffer_len < 0) {
         mp_raise_ValueError(MP_ERROR_TEXT("invalid ibuf"));
     }
 
+    float gain_db = PDM_PCM_DEFAULT_GAIN_DB;
+    if (args[ARG_gain].u_obj != mp_const_none) {
+        gain_db = pdm_pcm_get_valid_gain_db(mp_obj_get_float(args[ARG_gain].u_obj));
+    }
+
+    pdm_pcm_check_channel_available(self, self->id);
+    if (format == STEREO) {
+        pdm_pcm_check_channel_available(self, pdm_pcm_pair_channel_id(self->id));
+    }
+
+    /* -- Release the current configuration (if any) and apply the new one -- */
+    pdm_pcm_release(self);
+
+    self->sck = pins_af_config[0].pin;
+    self->data = pins_af_config[1].pin;
+    self->format = format;
+    self->bits = bits;
+    self->sample_rate = sample_rate;
+    self->gain_db = gain_db;
     self->io_mode = BLOCKING;
     self->callback_for_non_blocking = MP_OBJ_NULL;
+    self->non_blocking_descriptor.copy_in_progress = false;
 
-    ringbuf_alloc(&self->ring_buffer, ring_buffer_len);
-    pdm_pcm_rx_buffer_init(&self->rx_buffer);
-    pdm_pcm_init(self);
-    pdm_pcm_set_gain(self);
-    pdm_pcm_start(self);
+    nlr_buf_t nlr;
+    if (nlr_push(&nlr) == 0) {
+        pdm_pcm_acquire(self, pins_af_config, ring_buffer_len);
+        nlr_pop();
+    } else {
+        pdm_pcm_release(self);
+        nlr_raise(nlr.ret_val);
+    }
 }
 
-static machine_pdm_pcm_obj_t *mp_machine_pdm_pcm_make_new_instance(mp_int_t pdm_pcm_id) {
-    (void)pdm_pcm_id;
-    machine_pdm_pcm_obj_t *self = NULL;
-    for (uint8_t i = 0; i < MICROPY_PY_MACHINE_PDM_PCM_NUM_ENTRIES; i++) {
-        if (MP_STATE_PORT(machine_pdm_pcm_obj[i]) == NULL) {
-            self = mp_obj_malloc(machine_pdm_pcm_obj_t, &machine_pdm_pcm_type);
-            MP_STATE_PORT(machine_pdm_pcm_obj[i]) = self;
-            self->id = i;
-            break;
+// Returns the live object for the id (resolved from the pins if not given), or a new one.
+static machine_pdm_pcm_obj_t *mp_machine_pdm_pcm_make_new_instance(mp_obj_t id_obj, mp_arg_val_t *args) {
+    mp_int_t pdm_pcm_id;
+    if (id_obj == MP_OBJ_NULL) {
+        const mp_obj_t pins[PDM_PCM_NUM_PINS] = { args[ARG_sck].u_obj, args[ARG_data].u_obj };
+        mp_hal_pin_af_config_t pins_af_config[PDM_PCM_NUM_PINS];
+        pdm_pcm_id = pdm_pcm_pins_resolve(pins_af_config, MACHINE_PIN_AF_UNIT_NONE, pins);
+    } else {
+        if (!mp_obj_is_int(id_obj)) {
+            mp_raise_TypeError(MP_ERROR_TEXT("PDM_PCM id must be an integer"));
+        }
+        pdm_pcm_id = mp_obj_get_int(id_obj);
+        if (pdm_pcm_id < 0 || pdm_pcm_id >= MICROPY_PY_MACHINE_PDM_PCM_NUM_ENTRIES) {
+            mp_raise_ValueError(MP_ERROR_TEXT("PDM_PCM id out of range"));
         }
     }
 
+    machine_pdm_pcm_obj_t *self = MP_STATE_PORT(machine_pdm_pcm_obj[pdm_pcm_id]);
     if (self == NULL) {
-        mp_raise_ValueError(MP_ERROR_TEXT("all available PDM_PCM instances are allocated"));
+        // Registered only once initialized, so it is just collected if the init fails.
+        self = mp_obj_malloc(machine_pdm_pcm_obj_t, &machine_pdm_pcm_type);
+        self->id = pdm_pcm_id;
+        self->channels[0] = NULL;
+        self->channels[1] = NULL;
+        self->irq_channel = NULL;
+        self->non_blocking_descriptor.copy_in_progress = false;
     }
 
     return self;
+}
+
+static bool mp_machine_pdm_pcm_is_active(machine_pdm_pcm_obj_t *self) {
+    return pdm_pcm_is_active(self);
 }
 
 static void mp_machine_pdm_pcm_irq_update(machine_pdm_pcm_obj_t *self) {
@@ -634,10 +717,13 @@ static mp_obj_t machine_pdm_pcm_gain(size_t n_args, const mp_obj_t *args) {
 
     if (n_args == 1) {
         return mp_obj_new_float(self->gain_db);
-    } else {
-        self->gain_db = pdm_pcm_get_valid_gain_db(mp_obj_get_float(args[1]));
-        pdm_pcm_set_gain(self);
     }
+
+    if (!pdm_pcm_is_active(self)) {
+        mp_raise_OSError(MP_EPERM);
+    }
+    self->gain_db = pdm_pcm_get_valid_gain_db(mp_obj_get_float(args[1]));
+    pdm_pcm_set_gain(self);
     return mp_const_none;
 }
 static MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN(machine_pdm_pcm_gain_obj, 1, 2, machine_pdm_pcm_gain);
@@ -648,22 +734,14 @@ static MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN(machine_pdm_pcm_gain_obj, 1, 2, machi
 
 
 static void mp_machine_pdm_pcm_deinit(machine_pdm_pcm_obj_t *self) {
-    pdm_pcm_stop(self);
-    pdm_pcm_channel_irq_deinit(self->irq_channel);
-    pdm_pcm_channel_deinit(self->channels[0]);
-    pdm_pcm_channel_free(self->channels[0]);
-    if (self->format == STEREO) {
-        pdm_pcm_channel_deinit(self->channels[1]);
-        pdm_pcm_channel_free(self->channels[1]);
-    }
-    MP_STATE_PORT(machine_pdm_pcm_obj[self->id]) = NULL;
+    pdm_pcm_release(self);
 }
 
 void machine_pdm_pcm_deinit_all(void) {
     for (uint8_t i = 0; i < MICROPY_PY_MACHINE_PDM_PCM_NUM_ENTRIES; i++) {
         machine_pdm_pcm_obj_t *pdm_pcm_obj = MP_STATE_PORT(machine_pdm_pcm_obj[i]);
         if (pdm_pcm_obj != NULL) {
-            mp_machine_pdm_pcm_deinit(pdm_pcm_obj);
+            pdm_pcm_release(pdm_pcm_obj);
         }
     }
 }
