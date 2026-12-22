@@ -785,16 +785,13 @@ PDM-PCM objects can be created and initialized using::
 
     from machine import PDM_PCM
 
-    clk_pin = "P8_5"
-    data_pin = "P8_6"
-
+    # On-board microphone (id 3: sck="P8_5", data="P8_6")
     pdm_pcm = PDM_PCM(
-    sck=clk_pin,
-    data=data_pin,
-    sample_rate=16000,
-    bits=PDM_PCM.BITS_16,
-    format=PDM_PCM.MONO,
-    gain=0,
+        3,
+        sample_rate=16000,
+        bits=PDM_PCM.BITS_16,
+        format=PDM_PCM.STEREO,
+        gain=0,
     )
 
 2 modes of operation are supported:
@@ -805,28 +802,45 @@ PDM-PCM objects can be created and initialized using::
 Constructor
 ^^^^^^^^^^^^
 
-.. class:: PDM_PCM(clk, data, sample_rate, bits, format, gain, ibuf)
+.. class:: PDM_PCM([id], *, sck=None, data=None, sample_rate=16000, bits=16, format=MONO, gain=None, ibuf=4000)
+
+   - ``id`` is the PDM channel (``0`` to ``5``). Use the board pinout diagram to find the clock and data pins of each channel.
+     Can be omitted if the pins are given, in which case it is resolved from the pins.
 
    Keyword-only parameters that are supported on this port:
 
-     - ``clk`` is a pin object for the clock line
-     - ``data`` is a pin object for the data line
+     - ``sck`` is a pin object (or name) for the clock line. If not given, it is resolved from ``id``.
+     - ``data`` is a pin object (or name) for the data line. If not given, it is resolved from ``id``.
      - ``sample_rate`` specifies audio sampling rate. **Currently only 16 KHz sample rate is supported**.
      - ``bits`` specifies word length - 16 and 32 being accepted values.
      - ``format`` specifies channel format - STEREO or MONO.
-     - ``gain`` is the gain in dB. In case of STEREO format is applies to both channels. The range goes from -103 to +83 dB with 6 dB step. Values will be rounded to the closest step.
-     - ``ibuf`` is the size of the internal ring buffer (in bytes) storing the incoming audio data stream. Default is 20000.
+     - ``gain`` is the gain in dB. In case of STEREO format is applies to both channels. The range goes from -103 to +83 dB with 6 dB step. Values will be rounded to the closest step and clipped to the range. Default is 23 dB.
+     - ``ibuf`` is the size of the internal ring buffer (in bytes) storing the incoming audio data stream. Default is 4000.
+
+   At least one of ``id`` or the pins must be given. If both are given, the pins must belong to the ``id``,
+   otherwise a ``ValueError`` is raised.
+   Creating an object with the ``id`` of a live object reconfigures and returns that object.
+
+   .. note::
+
+       In ``STEREO`` format, the ``id`` channel and its pair channel (``id ^ 1``, for example ``3`` and ``2``)
+       sample the same clock and data lines, one for each microphone of the stereo pair.
+       The pair channel cannot be used by another ``PDM_PCM`` object meanwhile.
 
 Methods
 ^^^^^^^^
 
-.. method:: PDM_PCM.init(clk, data, sample_rate, bits, format, gain, ibuf)
+.. method:: PDM_PCM.init(*, sck=None, data=None, sample_rate=16000, bits=16, format=MONO, gain=None, ibuf=4000)
     
-    Initializes the PDM_PCM hardware as per the specified parameters. See the constructor for details on the supported parameters.
+    Reconfigures the PDM_PCM object, keeping its ``id``. See the constructor for details on the supported parameters.
+    Parameters not given are reset to their default values.
+    If the new configuration is not valid, the object keeps its current configuration.
 
 .. method:: PDM_PCM.deinit()
 
-    Deinitializes the PDM_PCM object.
+    Deinitializes the PDM_PCM object. Calling it more than once has no effect.
+    The object can be initialized again with ``init()``.
+    ``readinto()`` and setting the ``gain()`` raise an ``OSError`` while the object is deinitialized.
 
 .. method::  PDM_PCM.readinto(buf)
 
@@ -842,8 +856,8 @@ Methods
 
 .. method::  PDM_PCM.gain([gain])
     
-    Set/get the gain for of all the channels. The gain is specified in dB. The range goes from -103 to +83 dB with 6 dB step. Values will be rounded to the closest step.
-    Default is 0 dB.
+    Set/get the gain for of all the channels. The gain is specified in dB. The range goes from -103 to +83 dB with 6 dB step. Values will be rounded to the closest step and clipped to the range.
+    Default is 23 dB.
 
 Constants
 ^^^^^^^^^^
