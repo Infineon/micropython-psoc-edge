@@ -60,6 +60,9 @@ static const mp_rom_map_elem_t psoc_edge_module_globals_table[] = {
     #if MICROPY_ENABLE_EXT_QSPI_FLASH
     { MP_ROM_QSTR(MP_QSTR_QSPI_Flash),       MP_ROM_PTR(&psoc_edge_qspi_flash_type) },
     #endif
+    #if MICROPY_PY_PSOC_EDGE_DISPLAY
+    { MP_ROM_QSTR(MP_QSTR_Display),          MP_ROM_PTR(&psoc_edge_display_type) },
+    #endif
 };
 static MP_DEFINE_CONST_DICT(psoc_edge_module_globals, psoc_edge_module_globals_table);
 
