@@ -33,9 +33,80 @@ for rate in sampling_rates:
             )
             pdm_pcm.deinit()
 
+###############################################################################
+print("\n2. id and pins")
+
+from machine import mem32
+
+PDM0_ROUTE_CTL = 0x44400020  # Bit n set: channel n reads the data pin of channel n ^ 1.
+
+
+def check(name, f):
+    try:
+        print(name, ":", f())
+    except Exception as e:
+        print(name, ":", type(e).__name__, e)
+
+
+# id 4 is P9_2 (sck) and P9_3 (data)
+pdm_pcm = PDM_PCM(4)
+print(pdm_pcm)
+print("same object for same pins:", PDM_PCM(sck=sck_pin_name, data=data_pin_name) is pdm_pcm)
+pdm_pcm.init(format=PDM_PCM.STEREO)
+print("init keeps id:", pdm_pcm)
+check("invalid init keeps config", lambda: pdm_pcm.init(bits=24))
+print("still reading:", pdm_pcm.readinto(rx_buf))
+check("id and pins mismatch", lambda: PDM_PCM(3, sck=sck_pin_name, data=data_pin_name))
+check("no id and no pins", lambda: PDM_PCM())
+check("id out of range", lambda: PDM_PCM(6))
+check("id not integer", lambda: PDM_PCM("P9_2"))
+check("pin without PDM", lambda: PDM_PCM(sck="P16_0", data=data_pin_name))
+pdm_pcm.deinit()
+pdm_pcm.deinit()
+check("readinto after deinit", lambda: pdm_pcm.readinto(rx_buf))
+check("set gain after deinit", lambda: pdm_pcm.gain(0))
+pdm_pcm.init()
+print("readinto after re-init:", pdm_pcm.readinto(rx_buf))
+pdm_pcm.deinit()
+# A deinitialized object still owns its buffers until it is collected.
+del pdm_pcm
 
 ###############################################################################
-print("\n2. irq non-blocking read implementation ")
+print("\n3. stereo pair")
+
+pdm_pcm = PDM_PCM(5, format=PDM_PCM.STEREO)
+# The route register is only readable while a channel is active.
+print("stereo 5 routes channel 4 to data 5:", mem32[PDM0_ROUTE_CTL] & 0xFF == 0x10)
+check("pair channel in use", lambda: PDM_PCM(4))
+pdm_pcm.deinit()
+del pdm_pcm
+
+pdm_pcm = PDM_PCM(4)
+print("deinit clears route:", mem32[PDM0_ROUTE_CTL] & 0xFF == 0)
+pdm_pcm.deinit()
+del pdm_pcm
+
+#############################
+print("\n4. Set/Get gain")
+
+pdm_pcm = PDM_PCM(
+    sck=sck_pin_name,
+    data=data_pin_name,
+    sample_rate=16000,
+    bits=PDM_PCM.BITS_16,
+    format=PDM_PCM.STEREO,
+)
+
+pdm_pcm.gain(-50)
+print(f"Get gain equal set gain: {pdm_pcm.gain() == -50}")
+pdm_pcm.gain(200)
+print("Gain clamped to max:", pdm_pcm.gain())
+pdm_pcm.gain(-200)
+print("Gain clamped to min:", pdm_pcm.gain())
+pdm_pcm.deinit()
+
+###############################################################################
+print("\n5. irq non-blocking read implementation ")
 
 rx_done = False
 
@@ -65,19 +136,4 @@ while not rx_done:
 
 print("rx blocking done")
 
-pdm_pcm.deinit()
-
-#############################
-print("\n3. Set/Get gain")
-
-pdm_pcm = PDM_PCM(
-    sck=sck_pin_name,
-    data=data_pin_name,
-    sample_rate=16000,
-    bits=PDM_PCM.BITS_16,
-    format=PDM_PCM.STEREO,
-)
-
-pdm_pcm.gain(-50)
-print(f"Get gain equal set gain: {pdm_pcm.gain() == -50}")
 pdm_pcm.deinit()

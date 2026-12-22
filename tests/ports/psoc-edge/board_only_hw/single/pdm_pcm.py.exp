@@ -4,8 +4,30 @@ data received for format = 1, bits = 32, rate = 16000 : 64 bytes read
 data received for format = 2, bits = 16, rate = 16000 : 64 bytes read
 data received for format = 2, bits = 32, rate = 16000 : 64 bytes read
 
-2. irq non-blocking read implementation 
-rx blocking done
+2. id and pins
+PDM_PCM(id=4, sck='P9_2', data='P9_3', sample_rate=16000, bits=16, format=1, gain=23.000000, ibuf=4000)
+same object for same pins: True
+init keeps id: PDM_PCM(id=4, sck='P9_2', data='P9_3', sample_rate=16000, bits=16, format=2, gain=23.000000, ibuf=4000)
+invalid init keeps config : ValueError invalid word length
+still reading: 64
+id and pins mismatch : ValueError the id does not match the discovered id from the provided pins.
+no id and no pins : ValueError no id or pins have been provided. At least one of them must be specified.
+id out of range : ValueError PDM_PCM id out of range
+id not integer : TypeError PDM_PCM id must be an integer
+pin without PDM : ValueError Pin 'P16_0' does not support 'PDM_CLK'.
+readinto after deinit : OSError [Errno 1] EPERM
+set gain after deinit : OSError [Errno 1] EPERM
+readinto after re-init: 64
 
-3. Set/Get gain
+3. stereo pair
+stereo 5 routes channel 4 to data 5: True
+pair channel in use : ValueError PDM channel 4 is used by PDM_PCM(5)
+deinit clears route: True
+
+4. Set/Get gain
 Get gain equal set gain: True
+Gain clamped to max: 83.0
+Gain clamped to min: -103.0
+
+5. irq non-blocking read implementation 
+rx blocking done
