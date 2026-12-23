@@ -4,7 +4,17 @@ data received for format = 1, bits = 32, rate = 16000 : 64 bytes read
 data received for format = 2, bits = 16, rate = 16000 : 64 bytes read
 data received for format = 2, bits = 32, rate = 16000 : 64 bytes read
 
-2. id and pins
+2. sample rates
+gain clamped at 48 kHz: 53.0
+rate 8000: frames/s ok: True, tone ok: True
+rate 16000: frames/s ok: True, tone ok: True
+rate 32000: frames/s ok: True, tone ok: True
+rate 48000: frames/s ok: True, tone ok: True
+same level for all rates: True
+rate not supported : ValueError rate not supported
+ibuf too small : ValueError ibuf must be larger than 2048
+
+3. id and pins
 PDM_PCM(id=4, sck='P9_2', data='P9_3', sample_rate=16000, bits=16, format=1, gain=23.000000, ibuf=4000)
 same object for same pins: True
 init keeps id: PDM_PCM(id=4, sck='P9_2', data='P9_3', sample_rate=16000, bits=16, format=2, gain=23.000000, ibuf=4000)
@@ -19,15 +29,15 @@ readinto after deinit : OSError [Errno 1] EPERM
 set gain after deinit : OSError [Errno 1] EPERM
 readinto after re-init: 64
 
-3. stereo pair
+4. stereo pair
 stereo 5 routes channel 4 to data 5: True
 pair channel in use : ValueError PDM channel 4 is used by PDM_PCM(5)
 deinit clears route: True
 
-4. Set/Get gain
+5. Set/Get gain
 Get gain equal set gain: True
 Gain clamped to max: 83.0
 Gain clamped to min: -103.0
 
-5. irq non-blocking read implementation 
+6. irq non-blocking read implementation 
 rx blocking done
