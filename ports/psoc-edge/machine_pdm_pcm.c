@@ -314,6 +314,13 @@ static inline void pdm_pcm_block_deinit(pdm_pcm_block_obj_t *block) {
 
 #define MICROPY_PY_MACHINE_PDM_PCM_NUM_ENTRIES 6
 
+/**
+ * At 48 kHz, the FIFO is full 0.67 ms after the interrupt is triggered.
+ * A priority above the lowest one (used by most of the drivers) keeps it
+ * from overflowing while other interrupts are serviced.
+ */
+#define PDM_PCM_IRQ_PRIORITY (SYS_INT_IRQ_LOWEST_PRIORITY - 1)
+
 typedef struct _pdm_pcm_channel_obj_t {
     pdm_pcm_block_obj_t *block;
     uint8_t id;
@@ -338,7 +345,7 @@ MICROPY_PY_MACHINE_FOR_ALL_PDM_PCM(DEFINE_PDM_PCM_CHANNEL_IRQ_HANDLER)
         pdm_pcm_channel, \
         { \
             pdm_0_interrupts_##pdm_pcm_channel##_IRQn, \
-            SYS_INT_IRQ_LOWEST_PRIORITY, \
+            PDM_PCM_IRQ_PRIORITY, \
             PDM_PCM##pdm_pcm_channel##_Channel_IRQ_Handler \
         }, \
         NULL, \
@@ -427,6 +434,8 @@ static void pdm_pcm_channel_irq_init(pdm_pcm_channel_obj_t *chan_obj) {
     Cy_PDM_PCM_Channel_ClearInterrupt(chan_obj->block->periph, chan_obj->id, CY_PDM_PCM_INTR_MASK);
     Cy_PDM_PCM_Channel_SetInterruptMask(chan_obj->block->periph, chan_obj->id, CY_PDM_PCM_INTR_MASK);
 
+    /* sys_int_deinit() resets the priority to the lowest one. */
+    chan_obj->irq.priority = PDM_PCM_IRQ_PRIORITY;
     sys_int_init(&(chan_obj->irq));
 }
 
@@ -453,6 +462,7 @@ typedef struct _machine_pdm_pcm_obj_t {
     ringbuf_t ring_buffer;
     mp_obj_t callback_for_non_blocking;
     non_blocking_descriptor_t non_blocking_descriptor;
+    volatile uint8_t discard_rx_hw_fifo_frames;
 } machine_pdm_pcm_obj_t;
 
 static void pdm_pcm_read_half_rx_fifo_into_rx_buffer(machine_pdm_pcm_obj_t *self, uint32_t *rx_buf_next_frame_start_ptr) {
@@ -469,6 +479,15 @@ static void pdm_pcm_read_half_rx_fifo_into_rx_buffer(machine_pdm_pcm_obj_t *self
              * The stereo second channel uses the odd indexes.
              */
             rx_buf_next_frame_start_ptr[index * 2 + 1] = data;
+        }
+    }
+}
+
+static void pdm_pcm_discard_half_rx_fifo(machine_pdm_pcm_obj_t *self) {
+    for (uint32_t index = 0; index < RX_HW_FIFO_IRQ_TRIGGER_LEVEL; index++) {
+        (void)Cy_PDM_PCM_Channel_ReadFifo(self->channels[0]->block->periph, self->channels[0]->id);
+        if (self->format == STEREO) {
+            (void)Cy_PDM_PCM_Channel_ReadFifo(self->channels[1]->block->periph, self->channels[1]->id);
         }
     }
 }
@@ -531,20 +550,30 @@ static void pdm_pcm_copy_rx_buffer_to_ringbuf(machine_pdm_pcm_obj_t *self) {
 
 static void pdm_pcm_channel_irq_handler(uint8_t pdm_pcm_channel) {
     machine_pdm_pcm_obj_t *pdm_pcm_obj = (machine_pdm_pcm_obj_t *)pdm_pcm_channel_obj[pdm_pcm_channel].parent;
-    volatile uint32_t intr_status = Cy_PDM_PCM_Channel_GetInterruptStatusMasked(pdm_pcm_obj->irq_channel->block->periph, pdm_pcm_obj->irq_channel->id);
+    PDM_Type *periph = pdm_pcm_obj->irq_channel->block->periph;
+    uint8_t irq_channel_id = pdm_pcm_obj->irq_channel->id;
+    volatile uint32_t intr_status = Cy_PDM_PCM_Channel_GetInterruptStatusMasked(periph, irq_channel_id);
     if (CY_PDM_PCM_INTR_RX_TRIGGER & intr_status) {
-        pdm_pcm_read_into_rx_buffer(pdm_pcm_obj);
-        Cy_PDM_PCM_Channel_ClearInterrupt(pdm_pcm_obj->irq_channel->block->periph, pdm_pcm_obj->irq_channel->id, CY_PDM_PCM_INTR_RX_TRIGGER);
-        if (pdm_pcm_rx_buffer_is_half_full(&pdm_pcm_obj->rx_buffer)) {
-            pdm_pcm_copy_rx_buffer_to_ringbuf(pdm_pcm_obj);
-            if ((pdm_pcm_obj->io_mode == NON_BLOCKING) && (pdm_pcm_obj->non_blocking_descriptor.copy_in_progress)) {
-                fill_appbuf_from_ringbuf_non_blocking(pdm_pcm_obj);
+        if (pdm_pcm_obj->discard_rx_hw_fifo_frames > 0) {
+            pdm_pcm_discard_half_rx_fifo(pdm_pcm_obj);
+            pdm_pcm_obj->discard_rx_hw_fifo_frames--;
+        } else {
+            pdm_pcm_read_into_rx_buffer(pdm_pcm_obj);
+            if (pdm_pcm_rx_buffer_is_half_full(&pdm_pcm_obj->rx_buffer)) {
+                pdm_pcm_copy_rx_buffer_to_ringbuf(pdm_pcm_obj);
+                if ((pdm_pcm_obj->io_mode == NON_BLOCKING) && (pdm_pcm_obj->non_blocking_descriptor.copy_in_progress)) {
+                    fill_appbuf_from_ringbuf_non_blocking(pdm_pcm_obj);
+                }
             }
         }
-        if ((CY_PDM_PCM_INTR_RX_FIR_OVERFLOW | CY_PDM_PCM_INTR_RX_OVERFLOW | CY_PDM_PCM_INTR_RX_IF_OVERFLOW |
-             CY_PDM_PCM_INTR_RX_UNDERFLOW) & intr_status) {
-            Cy_PDM_PCM_Channel_ClearInterrupt(pdm_pcm_obj->irq_channel->block->periph, pdm_pcm_obj->irq_channel->id, CY_PDM_PCM_INTR_MASK);
-        }
+        Cy_PDM_PCM_Channel_ClearInterrupt(periph, irq_channel_id, CY_PDM_PCM_INTR_RX_TRIGGER);
+    }
+
+    /* The error flags are cleared even without a trigger, or the interrupt would keep firing. */
+    uint32_t intr_errors = intr_status & (CY_PDM_PCM_INTR_RX_FIR_OVERFLOW | CY_PDM_PCM_INTR_RX_OVERFLOW |
+        CY_PDM_PCM_INTR_RX_IF_OVERFLOW | CY_PDM_PCM_INTR_RX_UNDERFLOW);
+    if (intr_errors) {
+        Cy_PDM_PCM_Channel_ClearInterrupt(periph, irq_channel_id, intr_errors);
     }
 }
 
@@ -626,6 +655,11 @@ static void pdm_pcm_release(machine_pdm_pcm_obj_t *self) {
             self->channels[i] = NULL;
         }
     }
+    /* Freed now, or a re-init would need the old and the new buffer at the same time. */
+    if (self->ring_buffer.buf != NULL) {
+        m_del(uint8_t, self->ring_buffer.buf, self->ring_buffer.size);
+        self->ring_buffer.buf = NULL;
+    }
     if (MP_STATE_PORT(machine_pdm_pcm_obj[self->id]) == self) {
         MP_STATE_PORT(machine_pdm_pcm_obj[self->id]) = NULL;
     }
@@ -659,6 +693,16 @@ static void pdm_pcm_acquire(machine_pdm_pcm_obj_t *self, const mp_hal_pin_af_con
 
     pdm_pcm_set_gain(self);
 
+    /**
+     * The samples of the first 60 ms after the start are discarded:
+     * - The filters output saturated samples while they settle (up to 64 samples).
+     * - The KIT_PSE84_AI microphones output a burst when they wake up with the clock,
+     *   12 to 17 ms after the start, which decays in about 40 ms.
+     */
+    #define PDM_PCM_START_DISCARD_MS (60)
+    self->discard_rx_hw_fifo_frames = (self->sample_rate * PDM_PCM_START_DISCARD_MS / 1000 + RX_HW_FIFO_IRQ_TRIGGER_LEVEL - 1) / RX_HW_FIFO_IRQ_TRIGGER_LEVEL;
+#undef PDM_PCM_START_DISCARD_MS
+
     MP_STATE_PORT(machine_pdm_pcm_obj[self->id]) = self;
 
     Cy_PDM_PCM_Activate_Channel(self->channels[0]->block->periph, self->channels[0]->id);
@@ -691,9 +735,10 @@ static void mp_machine_pdm_pcm_init_helper(machine_pdm_pcm_obj_t *self, mp_arg_v
         mp_raise_ValueError(MP_ERROR_TEXT("rate not supported"));
     }
 
+    /* The samples are copied to the ring buffer in blocks, so it must fit at least one. */
     mp_int_t ring_buffer_len = args[ARG_ibuf].u_int;
-    if (ring_buffer_len < 0) {
-        mp_raise_ValueError(MP_ERROR_TEXT("invalid ibuf"));
+    if (ring_buffer_len <= PDM_PCM_SIZEOF_NON_BLOCKING_COPY_IN_BYTES) {
+        mp_raise_msg_varg(&mp_type_ValueError, MP_ERROR_TEXT("ibuf must be larger than %d"), PDM_PCM_SIZEOF_NON_BLOCKING_COPY_IN_BYTES);
     }
 
     float gain_db = PDM_PCM_DEFAULT_GAIN_DB;
@@ -754,6 +799,7 @@ static machine_pdm_pcm_obj_t *mp_machine_pdm_pcm_make_new_instance(mp_obj_t id_o
         self->channels[0] = NULL;
         self->channels[1] = NULL;
         self->irq_channel = NULL;
+        self->ring_buffer.buf = NULL;
         self->non_blocking_descriptor.copy_in_progress = false;
     }
 
