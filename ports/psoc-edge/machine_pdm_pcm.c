@@ -25,6 +25,7 @@
  */
 
 #include <stdlib.h>
+#include <string.h>
 #include <math.h>
 #include "cy_pdl.h"
 #include "cybsp.h"
@@ -135,6 +136,58 @@ static inline uint32_t *pdm_pcm_rx_buffer_get_next_frame_to_fill(pcm_pdm_rx_fifo
     return next_writable_frame_segment;
 }
 
+/* -------------------------------- Sample Rates -------------------------------- */
+
+/**
+ * The sample rate is the PDM clock (1.536 MHz, see pdm_pcm_block_init())
+ * divided by the CIC, FIR0 and FIR1 decimations of each channel. As the PDM
+ * clock is the same for all the rates, each channel can use a different one.
+ *
+ * Each CIC decimation halving lowers the level by 30 dB (5th order).
+ * It is compensated with the FIR0 scale when FIR0 is used, keeping the full
+ * gain range. Otherwise, with the FIR1 scale, which lowers the maximum gain.
+ */
+
+typedef struct _pdm_pcm_rate_config_t {
+    uint32_t sample_rate;
+    cy_en_pdm_pcm_ch_cic_decimcode_t cic_decim_code;
+    cy_en_pdm_pcm_ch_fir0_decimcode_t fir0_decim_code;
+    bool fir0_enable;
+    uint8_t fir0_scale;
+    cy_en_pdm_pcm_ch_fir1_decimcode_t fir1_decim_code;
+    int8_t fir1_scale_offset;
+} pdm_pcm_rate_config_t;
+
+static const pdm_pcm_rate_config_t pdm_pcm_rate_configs[] = {
+    { SAMPLE_RATE_8000,  CY_PDM_PCM_CHAN_CIC_DECIM_32, CY_PDM_PCM_CHAN_FIR0_DECIM_3, true,  14, CY_PDM_PCM_CHAN_FIR1_DECIM_2, 0 },
+    { SAMPLE_RATE_16000, CY_PDM_PCM_CHAN_CIC_DECIM_16, CY_PDM_PCM_CHAN_FIR0_DECIM_3, true,  9,  CY_PDM_PCM_CHAN_FIR1_DECIM_2, 0 },
+    { SAMPLE_RATE_32000, CY_PDM_PCM_CHAN_CIC_DECIM_8,  CY_PDM_PCM_CHAN_FIR0_DECIM_3, true,  4,  CY_PDM_PCM_CHAN_FIR1_DECIM_2, 0 },
+    { SAMPLE_RATE_48000, CY_PDM_PCM_CHAN_CIC_DECIM_16, CY_PDM_PCM_CHAN_FIR0_DECIM_1, false, 0,  CY_PDM_PCM_CHAN_FIR1_DECIM_2, -5 },
+};
+
+static const pdm_pcm_rate_config_t *pdm_pcm_rate_config_get(uint32_t sample_rate) {
+    for (uint8_t i = 0; i < MP_ARRAY_SIZE(pdm_pcm_rate_configs); i++) {
+        if (pdm_pcm_rate_configs[i].sample_rate == sample_rate) {
+            return &pdm_pcm_rate_configs[i];
+        }
+    }
+    return NULL;
+}
+
+/**
+ * FIR0 lowpass for its decimation by 3 (8, 16 and 32 kHz rates). It passes up
+ * to 1/12 of its input rate (the final band) and attenuates at least 68 dB from
+ * 1/4 of it (the band aliased by the decimation). The coefficients are shared
+ * by all the channels.
+ * It is a 30 taps symmetric filter (Kaiser window, beta 7). The hardware takes
+ * taps 0 to 15 and mirrors taps 13 to 0, so tap 15 equals tap 14. The sum of
+ * the taps is 2^14, unity gain with a FIR0 scale of 14.
+ */
+static const cy_stc_pdm_pcm_fir_coeff_t pdm_pcm_fir0_coeffs[8] = {
+    { 1, 8 }, { 10, -19 }, { -69, -57 }, { 91, 275 },
+    { 202, -293 }, { -842, -615 }, { 947, 3359 }, { 5194, 5194 },
+};
+
 /* -------------------------------- PDM Block -------------------------------- */
 
 typedef struct _pdm_pcm_block_obj_t {
@@ -229,9 +282,10 @@ static void pdm_pcm_block_init(pdm_pcm_block_obj_t *block) {
         .clksel = CY_PDM_PCM_SEL_SRSS_CLOCK,
         .halverate = CY_PDM_PCM_RATE_FULL,
         .route = 0,
-        .fir0_coeff_user_value = false,
+        .fir0_coeff_user_value = true,
         .fir1_coeff_user_value = false,
     };
+    memcpy(pdm_pcm_block_conf.fir0_coeff, pdm_pcm_fir0_coeffs, sizeof(pdm_pcm_fir0_coeffs));
 
     cy_en_pdm_pcm_status_t ret = Cy_PDM_PCM_Init(block->periph, &pdm_pcm_block_conf);
     pdm_pcm_assert_raise_val("PDM PCM initialization failed with code: %d \r\n", ret);
@@ -321,7 +375,7 @@ static void pdm_pcm_channel_route(pdm_pcm_channel_obj_t *chan_obj, bool use_pair
     }
 }
 
-static void pdm_pcm_channel_init(pdm_pcm_channel_obj_t *chan_obj, sample_rate_t sample_rate, pdm_pcm_word_length_t word_length, bool second_channel) {
+static void pdm_pcm_channel_init(pdm_pcm_channel_obj_t *chan_obj, const pdm_pcm_rate_config_t *rate, pdm_pcm_word_length_t word_length, bool second_channel) {
 
     pdm_pcm_block_init(chan_obj->block);
     chan_obj->initialized = true;
@@ -334,19 +388,19 @@ static void pdm_pcm_channel_init(pdm_pcm_channel_obj_t *chan_obj, sample_rate_t 
      *   set a sample delay. See more in the
      *   PSOC™ Edge E8x2, E8x3, E8x5, E8x6 architecture reference manual Rev. *A
      *   Section 29.3.3, page 773.
-     * - TODO: Filter configuration base on sample_rate and PDM0 clock config.
+     * - The FIR1 scale is the gain, set by pdm_pcm_set_gain().
      */
     cy_stc_pdm_pcm_channel_config_t channel_config = {
         .sampledelay = (second_channel) ? 5: 1,
         .wordSize = (word_length == BITS_16) ? CY_PDM_PCM_WSIZE_16_BIT : CY_PDM_PCM_WSIZE_32_BIT,
         .signExtension = true,
         .rxFifoTriggerLevel = RX_HW_FIFO_IRQ_TRIGGER_LEVEL - 1,
-        .fir0_enable = false,
-        .cic_decim_code = CY_PDM_PCM_CHAN_CIC_DECIM_32,
-        .fir0_decim_code = CY_PDM_PCM_CHAN_FIR0_DECIM_1,
-        .fir0_scale = 0,
-        .fir1_decim_code = CY_PDM_PCM_CHAN_FIR1_DECIM_3,
-        .fir1_scale = 10,
+        .fir0_enable = rate->fir0_enable,
+        .cic_decim_code = rate->cic_decim_code,
+        .fir0_decim_code = rate->fir0_decim_code,
+        .fir0_scale = rate->fir0_scale,
+        .fir1_decim_code = rate->fir1_decim_code,
+        .fir1_scale = CY_PDM_PCM_CH_FIR1_SCALE_DEFAULT,
         .dc_block_disable = false,
         .dc_block_code = CY_PDM_PCM_CHAN_DCBLOCK_CODE_16,
     };
@@ -501,28 +555,32 @@ static void pdm_pcm_channel_irq_handler(uint8_t pdm_pcm_channel) {
 #define PDM_PCM_DEFAULT_GAIN_DB     (23.0)
 #define PDM_PCM_MIN_GAIN_DB         (-103.0)
 #define PDM_PCM_MAX_GAIN_DB         (83.0)
+#define PDM_PCM_GAIN_STEP_DB        (6.0)
 
-static float pdm_pcm_get_valid_gain_db(float gain_db) {
+// The rates compensating their level with the FIR1 scale have a lower maximum gain.
+static float pdm_pcm_get_valid_gain_db(const pdm_pcm_rate_config_t *rate, float gain_db) {
+    float max_gain_db = PDM_PCM_MAX_GAIN_DB + PDM_PCM_GAIN_STEP_DB * rate->fir1_scale_offset;
     if (gain_db < PDM_PCM_MIN_GAIN_DB) {
         return PDM_PCM_MIN_GAIN_DB;
-    } else if (gain_db > PDM_PCM_MAX_GAIN_DB) {
-        return PDM_PCM_MAX_GAIN_DB;
+    } else if (gain_db > max_gain_db) {
+        return max_gain_db;
     } else {
         return gain_db;
     }
 }
 
-static cy_en_pdm_pcm_gain_sel_t pdm_pcm_gain_db_to_scale(float gain_db) {
+static cy_en_pdm_pcm_gain_sel_t pdm_pcm_gain_db_to_scale(const pdm_pcm_rate_config_t *rate, float gain_db) {
     /**
     * The gain scale goes from PDM_PCM_MIN_GAIN_DB to PDM_PCM_MAX_GAIN_DB in
     * steps of 6 dB. The db gains map to an enum in the range from 0 to
-    * (PDM_PCM_MAX_GAIN_DB - PDM_PCM_MIN_GAIN_DB) / 6 dB.
+    * (PDM_PCM_MAX_GAIN_DB - PDM_PCM_MIN_GAIN_DB) / 6 dB, shifted by the
+    * level compensation of the rate.
     */
-    return (cy_en_pdm_pcm_gain_sel_t)roundf((PDM_PCM_MAX_GAIN_DB - gain_db) / 6.0);
+    return (cy_en_pdm_pcm_gain_sel_t)(roundf((PDM_PCM_MAX_GAIN_DB - gain_db) / PDM_PCM_GAIN_STEP_DB) + rate->fir1_scale_offset);
 }
 
 static void pdm_pcm_set_gain(machine_pdm_pcm_obj_t *self) {
-    cy_en_pdm_pcm_gain_sel_t gain_scale = pdm_pcm_gain_db_to_scale(self->gain_db);
+    cy_en_pdm_pcm_gain_sel_t gain_scale = pdm_pcm_gain_db_to_scale(pdm_pcm_rate_config_get(self->sample_rate), self->gain_db);
     Cy_PDM_PCM_SetGain(self->channels[0]->block->periph, self->channels[0]->id, gain_scale);
     if (self->format == STEREO) {
         Cy_PDM_PCM_SetGain(self->channels[1]->block->periph, self->channels[1]->id, gain_scale);
@@ -589,10 +647,11 @@ static void pdm_pcm_acquire(machine_pdm_pcm_obj_t *self, const mp_hal_pin_af_con
      * For stereo, the interrupt is taken from the second channel,
      * which samples with a longer delay than the first one.
      */
+    const pdm_pcm_rate_config_t *rate = pdm_pcm_rate_config_get(self->sample_rate);
     pdm_pcm_channel_obj_t *irq_channel = self->channels[0];
-    pdm_pcm_channel_init(self->channels[0], self->sample_rate, self->bits, false);
+    pdm_pcm_channel_init(self->channels[0], rate, self->bits, false);
     if (self->format == STEREO) {
-        pdm_pcm_channel_init(self->channels[1], self->sample_rate, self->bits, true);
+        pdm_pcm_channel_init(self->channels[1], rate, self->bits, true);
         irq_channel = self->channels[1];
     }
     pdm_pcm_channel_irq_init(irq_channel);
@@ -627,11 +686,8 @@ static void mp_machine_pdm_pcm_init_helper(machine_pdm_pcm_obj_t *self, mp_arg_v
         mp_raise_ValueError(MP_ERROR_TEXT("invalid word length"));
     }
 
-    mp_int_t sample_rate = args[ARG_sample_rate].u_int;
-    if (sample_rate != SAMPLE_RATE_16000) {
-        /**
-         * TODO: Enable different sample rates
-         */
+    const pdm_pcm_rate_config_t *rate = pdm_pcm_rate_config_get(args[ARG_sample_rate].u_int);
+    if (rate == NULL) {
         mp_raise_ValueError(MP_ERROR_TEXT("rate not supported"));
     }
 
@@ -642,7 +698,7 @@ static void mp_machine_pdm_pcm_init_helper(machine_pdm_pcm_obj_t *self, mp_arg_v
 
     float gain_db = PDM_PCM_DEFAULT_GAIN_DB;
     if (args[ARG_gain].u_obj != mp_const_none) {
-        gain_db = pdm_pcm_get_valid_gain_db(mp_obj_get_float(args[ARG_gain].u_obj));
+        gain_db = pdm_pcm_get_valid_gain_db(rate, mp_obj_get_float(args[ARG_gain].u_obj));
     }
 
     pdm_pcm_check_channel_available(self, self->id);
@@ -657,7 +713,7 @@ static void mp_machine_pdm_pcm_init_helper(machine_pdm_pcm_obj_t *self, mp_arg_v
     self->data = pins_af_config[1].pin;
     self->format = format;
     self->bits = bits;
-    self->sample_rate = sample_rate;
+    self->sample_rate = rate->sample_rate;
     self->gain_db = gain_db;
     self->io_mode = BLOCKING;
     self->callback_for_non_blocking = MP_OBJ_NULL;
@@ -722,7 +778,7 @@ static mp_obj_t machine_pdm_pcm_gain(size_t n_args, const mp_obj_t *args) {
     if (!pdm_pcm_is_active(self)) {
         mp_raise_OSError(MP_EPERM);
     }
-    self->gain_db = pdm_pcm_get_valid_gain_db(mp_obj_get_float(args[1]));
+    self->gain_db = pdm_pcm_get_valid_gain_db(pdm_pcm_rate_config_get(self->sample_rate), mp_obj_get_float(args[1]));
     pdm_pcm_set_gain(self);
     return mp_const_none;
 }
