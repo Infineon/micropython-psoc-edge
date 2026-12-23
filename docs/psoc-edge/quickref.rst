@@ -812,11 +812,14 @@ Constructor
 
      - ``sck`` is a pin object (or name) for the clock line. If not given, it is resolved from ``id``.
      - ``data`` is a pin object (or name) for the data line. If not given, it is resolved from ``id``.
-     - ``sample_rate`` specifies audio sampling rate. **Currently only 16 KHz sample rate is supported**.
+     - ``sample_rate`` specifies audio sampling rate in Hz: ``8000``, ``16000``, ``32000`` or ``48000``.
      - ``bits`` specifies word length - 16 and 32 being accepted values.
      - ``format`` specifies channel format - STEREO or MONO.
-     - ``gain`` is the gain in dB. In case of STEREO format is applies to both channels. The range goes from -103 to +83 dB with 6 dB step. Values will be rounded to the closest step and clipped to the range. Default is 23 dB.
-     - ``ibuf`` is the size of the internal ring buffer (in bytes) storing the incoming audio data stream. Default is 4000.
+     - ``gain`` is the gain in dB. In case of STEREO format is applies to both channels. The range goes from -103 to +83 dB with 6 dB step
+       (up to +53 dB at 48000 Hz). Values will be rounded to the closest step and clipped to the range. Default is 23 dB.
+     - ``ibuf`` is the size of the internal ring buffer (in bytes) storing the incoming audio data stream. It must be larger than 2048. Default is 4000.
+       Each sample frame takes 8 bytes, whatever the ``bits`` and ``format``, so the default holds 500 frames (31 ms at 16000 Hz, 10 ms at 48000 Hz).
+       Use a larger ``ibuf`` for higher sample rates or when the application reads the data with delays.
 
    At least one of ``id`` or the pins must be given. If both are given, the pins must belong to the ``id``,
    otherwise a ``ValueError`` is raised.
@@ -827,6 +830,15 @@ Constructor
        In ``STEREO`` format, the ``id`` channel and its pair channel (``id ^ 1``, for example ``3`` and ``2``)
        sample the same clock and data lines, one for each microphone of the stereo pair.
        The pair channel cannot be used by another ``PDM_PCM`` object meanwhile.
+
+   .. note::
+
+       Different ``PDM_PCM`` objects can use different sample rates at the same time.
+
+   .. note::
+
+       The audio of the first 60 ms after the object is initialized is discarded. It contains the settling of the
+       filters and the start-up of the microphones.
 
 Methods
 ^^^^^^^^
@@ -857,7 +869,8 @@ Methods
 
 .. method::  PDM_PCM.gain([gain])
     
-    Set/get the gain for of all the channels. The gain is specified in dB. The range goes from -103 to +83 dB with 6 dB step. Values will be rounded to the closest step and clipped to the range.
+    Set/get the gain for of all the channels. The gain is specified in dB. The range goes from -103 to +83 dB with 6 dB step
+    (up to +53 dB at 48000 Hz). Values will be rounded to the closest step and clipped to the range.
     Default is 23 dB.
 
 Constants
