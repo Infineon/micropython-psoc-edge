@@ -56,6 +56,8 @@ python record-audio.py load
 
 > [!TIP]  The file transfer over the serial interface can be unreliable and may fail without needing to re-record. If the full flow fails at the load step, you can retry just the transfer independently with `load`, then play back the result with `play`, without repeating the recording.
 
+> [!NOTE]  The file transfer over the serial interface is slow (about 3 KB/s). A 5 s stereo recording at 48000 Hz is about 940 KB and takes around 6 minutes to load. Use a shorter `--time-sec` for the higher sample rates.
+
 **3. Play** — plays back the audio on the host:
 ```bash
 python record-audio.py play
@@ -74,7 +76,7 @@ python record-audio.py clean
 | `--audio-file` | `-o` | Output file name | `audio.raw` | any |
 | `--audio-script` | `-s` | Target recording script | `record-target.py` | any |
 | `--time-sec` | `-t` | Recording duration (seconds) | `5` | any int |
-| `--sample-rate` | `-r` | Sample rate in Hz | `16000` | `8000 16000 32000 44100 48000` |
+| `--sample-rate` | `-r` | Sample rate in Hz | `16000` | `8000 16000 32000 48000` |
 | `--bits-per-sample` | `-b` | Bits per sample | `16` | `16 32` |
 | `--format` | `-f` | Audio format | `2` | `1`=MONO, `2`=STEREO |
 | `--mode` | `-m` | I/O mode | `0` | `0`=blocking, `1`=non-blocking |
@@ -95,14 +97,14 @@ Mark each combination as validated (`✅`), failed (`❌`), poor audio quality (
 | 8000 | 32 | MONO | non-blocking | |
 | 8000 | 32 | STEREO | blocking | |
 | 8000 | 32 | STEREO | non-blocking | |
-| 16000 | 16 | MONO | blocking | `✅` |
-| 16000 | 16 | MONO | non-blocking | `✅` |
-| 16000 | 16 | STEREO | blocking | `✅` |
-| 16000 | 16 | STEREO | non-blocking | `✅` |
-| 16000 | 32 | MONO | blocking | `✅` |
-| 16000 | 32 | MONO | non-blocking | `✅` |
-| 16000 | 32 | STEREO | blocking | `✅` |
-| 16000 | 32 | STEREO | non-blocking | `👂` Electric sound|
+| 16000 | 16 | MONO | blocking | |
+| 16000 | 16 | MONO | non-blocking | |
+| 16000 | 16 | STEREO | blocking | |
+| 16000 | 16 | STEREO | non-blocking | |
+| 16000 | 32 | MONO | blocking | |
+| 16000 | 32 | MONO | non-blocking | |
+| 16000 | 32 | STEREO | blocking | |
+| 16000 | 32 | STEREO | non-blocking | |
 | 32000 | 16 | MONO | blocking | |
 | 32000 | 16 | MONO | non-blocking | |
 | 32000 | 16 | STEREO | blocking | |
@@ -111,14 +113,6 @@ Mark each combination as validated (`✅`), failed (`❌`), poor audio quality (
 | 32000 | 32 | MONO | non-blocking | |
 | 32000 | 32 | STEREO | blocking | |
 | 32000 | 32 | STEREO | non-blocking | |
-| 44100 | 16 | MONO | blocking | |
-| 44100 | 16 | MONO | non-blocking | |
-| 44100 | 16 | STEREO | blocking | |
-| 44100 | 16 | STEREO | non-blocking | |
-| 44100 | 32 | MONO | blocking | |
-| 44100 | 32 | MONO | non-blocking | |
-| 44100 | 32 | STEREO | blocking | |
-| 44100 | 32 | STEREO | non-blocking | |
 | 48000 | 16 | MONO | blocking | |
 | 48000 | 16 | MONO | non-blocking | |
 | 48000 | 16 | STEREO | blocking | |

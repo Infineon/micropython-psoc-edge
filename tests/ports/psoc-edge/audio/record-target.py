@@ -6,10 +6,13 @@ import time
 def record_audio_blocking(filename, time_sec):
     rx_buf = bytearray([0] * 128)
     with uio.open(filename, "wb") as f:
-        start_time = time.time()
-        while time.time() - start_time < time_sec:
-            num_read = pdm_pcm.readinto(rx_buf)
-            f.write(rx_buf[:num_read])
+        # time.time() has a 1 s resolution, which would shorten the recording.
+        start_time = time.ticks_ms()
+        while time.ticks_diff(time.ticks_ms(), start_time) < time_sec * 1000:
+            # A blocking read fills the whole buffer. Slicing it would allocate a copy
+            # on each read, and the garbage collections make the PDM samples drop.
+            pdm_pcm.readinto(rx_buf)
+            f.write(rx_buf)
 
 
 def record_audio_non_blocking(filename, time_sec):
@@ -24,8 +27,8 @@ def record_audio_non_blocking(filename, time_sec):
     pdm_pcm.irq(cback_data_ready)
 
     with uio.open(filename, "wb") as f:
-        start_time = time.time()
-        while time.time() - start_time < time_sec:
+        start_time = time.ticks_ms()
+        while time.ticks_diff(time.ticks_ms(), start_time) < time_sec * 1000:
             pdm_pcm.readinto(rx_buf)
             while not data_ready:
                 pass

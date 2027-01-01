@@ -154,7 +154,7 @@ def cli():
             "--sample-rate",
             type=int,
             default=16000,
-            choices=[8000, 16000, 32000, 44100, 48000],
+            choices=[8000, 16000, 32000, 48000],
             help="Sample rate in Hz (default: 16000)",
         )
         p.add_argument(
